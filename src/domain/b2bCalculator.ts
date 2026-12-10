@@ -129,3 +129,57 @@ export function calculateB2BMonthlySummary(
     remainingTaxReserveGrosze,
   };
 }
+
+/** The institution as the recipient (or ZUS's NRB "60000002 6…" anywhere in the text). */
+const ZUS_RECIPIENT_RE = /(^|[^A-ZĄĆĘŁŃÓŚŹŻ])ZUS([^A-ZĄĆĘŁŃÓŚŹŻ]|$)|ZAK[ŁL]AD UBEZPIECZE[ŃN] SPO[ŁL]ECZNYCH/;
+const ZUS_ACCOUNT_RE = /\d{2}\s?6000\s?0002\s?6/;
+/** Contribution titles, accepted only when the recipient is not some other named party. */
+const ZUS_TITLE_RE =
+  /SK[ŁL]ADK\w*\s+(ZDROWOTN|SPO[ŁL]ECZN|EMERYT|RENT|WYPADK|FUNDUSZ PRACY)|(^|[^A-ZĄĆĘŁŃÓŚŹŻ])(DRA|ZUS)([^A-ZĄĆĘŁŃÓŚŹŻ]|$)/;
+/** One-off corrections and interest are not the monthly contribution. */
+const ZUS_ONE_OFF_RE = /WYR[ÓO]WNANIE|KOREKTA|ZWROT|NADP[ŁL]AT|ODSETK/;
+
+function isZusPayment(t: Transaction): boolean {
+  const recipient = t.recipient.toUpperCase();
+  const title = t.title.toUpperCase();
+  if (ZUS_ONE_OFF_RE.test(`${recipient} ${title}`)) return false;
+  if (ZUS_RECIPIENT_RE.test(recipient) || ZUS_ACCOUNT_RE.test(`${recipient} ${title}`)) return true;
+  // no named recipient (empty column or just an account number): trust a contribution title
+  const anonymousRecipient = !/[A-ZĄĆĘŁŃÓŚŹŻ]{3}/.test(recipient.replace('BRAK DANYCH ODBIORCY', ''));
+  return anonymousRecipient && ZUS_TITLE_RE.test(title);
+}
+
+export interface ZusDetection {
+  monthlyGrosze: number;
+  monthsUsed: string[]; // YYYY-MM
+  paymentCount: number;
+}
+
+/**
+ * Typical monthly ZUS contribution from the imported transfers: the median of the latest (up to 3)
+ * monthly totals. Social and health contributions paid separately add up per month.
+ * Null when no regular ZUS payments are found (e.g. the business account was not imported).
+ */
+export function detectMonthlyZus(transactions: Transaction[]): ZusDetection | null {
+  const byMonth = new Map<string, { total: number; count: number }>();
+  for (const t of transactions) {
+    if (t.amountInGrosze >= 0 || !isZusPayment(t)) continue;
+    const month = t.date.slice(0, 7);
+    const entry = byMonth.get(month) ?? { total: 0, count: 0 };
+    entry.total += Math.abs(t.amountInGrosze);
+    entry.count += 1;
+    byMonth.set(month, entry);
+  }
+  if (byMonth.size === 0) return null;
+  // latest 3 months; a month far below the others is partial (e.g. health contribution not paid yet)
+  const recent = [...byMonth.keys()].sort().slice(-3);
+  const max = Math.max(...recent.map((m) => byMonth.get(m)!.total));
+  const latest = recent.filter((m) => byMonth.get(m)!.total >= max * 0.8);
+  // lower middle: a month with a doubled payment (late + current) must not win
+  const totals = latest.map((m) => byMonth.get(m)!.total).sort((a, b) => a - b);
+  return {
+    monthlyGrosze: totals[Math.floor((totals.length - 1) / 2)],
+    monthsUsed: latest,
+    paymentCount: latest.reduce((sum, m) => sum + byMonth.get(m)!.count, 0),
+  };
+}

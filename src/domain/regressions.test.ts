@@ -159,6 +159,36 @@ test('new default categories are added to an existing database once, before "Inn
   assert.ok(migrated.every((c) => c.maxMonthlyOccurrences > 0));
 });
 
+test('monthly ZUS is detected from transfers, corrections ignored', async () => {
+  const { detectMonthlyZus } = await import('./b2bCalculator.ts');
+  const txs = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-09-15;ZUS;Składki 09/2026 społeczne;-1500,00
+2026-09-15;ZUS;Składka zdrowotna 09/2026;-420,00
+2026-10-15;Zakład Ubezpieczeń Społecznych;Składki 10/2026;-1920,00
+2026-11-14;ZUS;Składki 11/2026;-1950,00
+2026-11-20;ZUS;Wyrównanie składek;-80,20
+2026-11-21;Sklep ZUSAMMEN;Zakupy;-20,00`).transactions;
+  const zus = detectMonthlyZus(txs);
+  assert.equal(zus?.monthlyGrosze, 192000); // median of 1920 / 1920 / 1950
+  assert.deepEqual(zus?.monthsUsed, ['2026-09', '2026-10', '2026-11']);
+  assert.equal(detectMonthlyZus(txs.filter((t) => !/ZUS|Zakład/.test(t.recipient))), null);
+
+  // recipient-less contribution titles count; an accountant mentioning ZUS and ZUS interest do not
+  const other = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-10-15;;Składka zdrowotna 10/2026;-420,00
+2026-10-15;;Składki społeczne 10/2026;-1500,00
+2026-10-20;Biuro Rachunkowe Kowalska;Księgowość + ZUS 10/2026;-300,00
+2026-10-21;ZUS;Odsetki za zwłokę;-12,00`).transactions;
+  assert.equal(detectMonthlyZus(other)?.monthlyGrosze, 192000);
+
+  // a partial latest month (health not yet paid) does not lower the result
+  const partial = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-10-15;ZUS;Składki 10/2026;-1920,00
+2026-11-15;ZUS;Składki 11/2026;-1920,00
+2026-12-15;ZUS;Składki społeczne 12/2026;-1500,00`).transactions;
+  assert.equal(detectMonthlyZus(partial)?.monthlyGrosze, 192000);
+});
+
 test('learned user rules override built-in categories and fix flags', () => {
   const [tx] = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
 2026-10-01;FRYZJER ANNA 123;usluga;-80,00`).transactions;

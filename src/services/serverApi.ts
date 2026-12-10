@@ -30,6 +30,27 @@ export async function fetchServerConfig(): Promise<ServerConfig | null> {
   }
 }
 
+export interface BackupFileInfo {
+  name: string;
+  savedAt: string;
+  sizeBytes: number;
+}
+
+export interface ServerBackupInfo {
+  database: BackupFileInfo | null;
+  snapshotCount: number;
+  keep: number;
+  latestSnapshot: BackupFileInfo | null;
+  oldestSnapshot: BackupFileInfo | null;
+  haAddon: boolean;
+}
+
+export async function fetchBackupInfo(): Promise<ServerBackupInfo> {
+  const res = await fetch(apiUrl('backups'), { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as ServerBackupInfo;
+}
+
 /** Returns the stored database with its revision, or null when the server has none yet. */
 export async function loadServerDb(): Promise<{ db: DatabaseState; revision: string } | null> {
   const res = await fetch(apiUrl('db'), { cache: 'no-store' });

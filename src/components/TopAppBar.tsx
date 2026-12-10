@@ -20,6 +20,7 @@ interface TopAppBarProps {
   onToggleTheme: () => void;
   isSyncing: boolean;
   cloudSyncEnabled: boolean;
+  hideCloudSync?: boolean; // self-hosted: data is on the server, Google Drive sign-in cannot work there
   lastSyncDate: string | null;
   onTriggerSync: () => void;
   onOpenExportReport: () => void;
@@ -35,6 +36,7 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
   onToggleTheme,
   isSyncing,
   cloudSyncEnabled,
+  hideCloudSync = false,
   lastSyncDate,
   onTriggerSync,
   onOpenExportReport,
@@ -91,6 +93,7 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
       {/* Action Buttons */}
       <div className="flex items-center gap-1 sm:gap-1.5">
         {/* Cloud Sync Status Button */}
+        {!hideCloudSync && (
         <button
           onClick={onTriggerSync}
           className={`p-1.5 rounded-full transition-colors cursor-pointer relative group ${
@@ -116,6 +119,7 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
             <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-500 ring-1 ring-white dark:ring-slate-900" />
           )}
         </button>
+        )}
 
         {/* Export Report / Share Sheet */}
         <button

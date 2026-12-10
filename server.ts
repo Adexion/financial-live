@@ -61,7 +61,12 @@ function writeDbDurably(json: string): void {
   if (fs.existsSync(DB_FILE)) {
     const localDay = new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD in local time
     const daily = path.join(BACKUP_DIR, `finguard-db-${localDay}.json`);
-    if (!fs.existsSync(daily)) fs.copyFileSync(DB_FILE, daily);
+    if (!fs.existsSync(daily)) {
+      fs.copyFileSync(DB_FILE, daily);
+      // keep the time of the saved state (not of the copy), so the backup panel tells the truth
+      const { atime, mtime } = fs.statSync(DB_FILE);
+      fs.utimesSync(daily, atime, mtime);
+    }
     const backups = fs.readdirSync(BACKUP_DIR).filter((f) => f.startsWith('finguard-db-')).sort();
     for (const old of backups.slice(0, Math.max(0, backups.length - BACKUPS_TO_KEEP))) {
       fs.rmSync(path.join(BACKUP_DIR, old));
@@ -241,6 +246,25 @@ app.use(express.json({ limit: '50mb' }));
 app.get('/api/config', (_req, res) => {
   const cfg = readLlmConfig();
   res.json({ llmEnabled: Boolean(cfg.baseUrl && cfg.model), llmModel: cfg.model || null, llmBatchSize: LLM_BATCH_SIZE });
+});
+
+/** Backup status for the settings screen: proves the data is saved and snapshotted. */
+app.get('/api/backups', (_req, res) => {
+  const fileInfo = (file: string) => {
+    const stat = fs.statSync(file);
+    return { name: path.basename(file), savedAt: stat.mtime.toISOString(), sizeBytes: stat.size };
+  };
+  const snapshots = fs.existsSync(BACKUP_DIR)
+    ? fs.readdirSync(BACKUP_DIR).filter((f) => f.startsWith('finguard-db-')).sort()
+    : [];
+  res.set('Cache-Control', 'no-store').json({
+    database: fs.existsSync(DB_FILE) ? fileInfo(DB_FILE) : null,
+    snapshotCount: snapshots.length,
+    keep: BACKUPS_TO_KEEP,
+    latestSnapshot: snapshots.length ? fileInfo(path.join(BACKUP_DIR, snapshots[snapshots.length - 1])) : null,
+    oldestSnapshot: snapshots.length ? fileInfo(path.join(BACKUP_DIR, snapshots[0])) : null,
+    haAddon: IS_HA_ADDON,
+  });
 });
 
 app.get('/api/db', (_req, res) => {

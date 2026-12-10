@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
   Building2, 
   Percent, 
@@ -30,6 +30,8 @@ import {
   getCachedAccessToken
 } from '../services/driveSync.ts';
 import { encryptDatabasePayload, decryptDatabasePayload } from '../domain/cryptoBackup.ts';
+import { ServerBackupPanel } from './ServerBackupPanel.tsx';
+import { detectMonthlyZus } from '../domain/b2bCalculator.ts';
 
 interface RulesAndB2BTabProps {
   b2bProfile: B2BProfile;
@@ -39,6 +41,7 @@ interface RulesAndB2BTabProps {
   fullDatabaseState: DatabaseState;
   onRestoreDatabase: (restoredState: DatabaseState) => void;
   onResetSeedData: () => void;
+  serverMode?: boolean; // running on its own server (HA add-on): show server backups instead of Google Drive
 }
 
 export const RulesAndB2BTab: React.FC<RulesAndB2BTabProps> = ({
@@ -49,12 +52,14 @@ export const RulesAndB2BTab: React.FC<RulesAndB2BTabProps> = ({
   fullDatabaseState,
   onRestoreDatabase,
   onResetSeedData,
+  serverMode = false,
 }) => {
   // B2B state
   const [vatRate, setVatRate] = useState(b2bProfile.vatRatePercent);
   const [pitRate, setPitRate] = useState(b2bProfile.pitRatePercent);
   const [taxType, setTaxType] = useState(b2bProfile.taxType);
   const [zusAmountPln, setZusAmountPln] = useState((b2bProfile.zusFixedGrosze / 100).toFixed(2));
+  const detectedZus = useMemo(() => detectMonthlyZus(fullDatabaseState.transactions), [fullDatabaseState.transactions]);
   const [isB2bSaved, setIsB2bSaved] = useState(false);
 
   // Cloud Sync state
@@ -160,7 +165,11 @@ export const RulesAndB2BTab: React.FC<RulesAndB2BTabProps> = ({
 
   return (
     <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-      {/* 1. GOOGLE DRIVE BACKUP & RESTORE MODULE */}
+      {/* 1. BACKUP: on a self-hosted server the data and its snapshots live there; Google sign-in
+          only works on the original AI Studio domain, so it is offered only without a server */}
+      {serverMode ? (
+        <ServerBackupPanel />
+      ) : (
       <section aria-labelledby="google-drive-sync-heading" className="p-4 rounded-3xl bg-white dark:bg-[#1a1c22] border border-slate-200 dark:border-slate-800 shadow-sm space-y-3.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -278,6 +287,7 @@ export const RulesAndB2BTab: React.FC<RulesAndB2BTabProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* 2. B2B & JDG PROFILE CONFIGURATION */}
       <section aria-labelledby="b2b-config-heading" className="p-4 rounded-3xl bg-white dark:bg-[#1a1c22] border border-slate-200 dark:border-slate-800 shadow-sm space-y-3.5">
@@ -348,6 +358,22 @@ export const RulesAndB2BTab: React.FC<RulesAndB2BTabProps> = ({
                 onChange={(e) => setZusAmountPln(e.target.value)}
                 className="w-full p-2.5 rounded-2xl bg-slate-100 dark:bg-[#23262d] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white"
               />
+              {detectedZus ? (
+                <p className="mt-1 text-[10px] text-slate-500 flex items-center gap-1 flex-wrap">
+                  Z przelewów do ZUS ({detectedZus.monthsUsed.join(', ')}): {formatGrosze(detectedZus.monthlyGrosze)}/mies.
+                  <button
+                    type="button"
+                    onClick={() => setZusAmountPln((detectedZus.monthlyGrosze / 100).toFixed(2))}
+                    className="font-semibold text-indigo-600 dark:text-indigo-400 underline cursor-pointer"
+                  >
+                    Wstaw
+                  </button>
+                </p>
+              ) : (
+                <p className="mt-1 text-[10px] text-slate-500">
+                  Nie znaleziono przelewów do ZUS: zaimportuj wyciąg z konta firmowego, z którego płacisz składki.
+                </p>
+              )}
             </div>
           </div>
 

@@ -478,6 +478,7 @@ export default function App() {
         onToggleTheme={() => setIsDarkMode(!isDarkMode)}
         isSyncing={isSyncing}
         cloudSyncEnabled={dbState.cloudSync.enabled}
+        hideCloudSync={serverConfig !== null}
         lastSyncDate={dbState.cloudSync.lastSyncDate}
         onTriggerSync={handleTriggerSync}
         onOpenExportReport={() => setIsExportModalOpen(true)}
@@ -568,6 +569,7 @@ export default function App() {
             fullDatabaseState={dbState}
             onRestoreDatabase={(restored) => setDbState(restored)}
             onResetSeedData={handleResetSeedData}
+            serverMode={serverConfig !== null}
           />
         )}
       </main>
