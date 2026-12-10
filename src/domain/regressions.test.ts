@@ -105,6 +105,8 @@ test('the city never becomes (part of) a merchant key', () => {
   assert.equal(normalizeMerchantKey(none, 'SKLEP SPOZYWCZY 12  ZABRZE POL 2026-10-02'), '');
   // merchant names containing generic words still learn
   assert.equal(normalizeMerchantKey(none, 'PRZELEWY24*SKLEP XYZ  POZNAN POL 2026-10-02'), 'XYZ');
+  // Curve card prefix is noise: the merchant after it is the key
+  assert.equal(normalizeMerchantKey(none, 'CRV*AMIC 1234  ZABRZE POL 2026-10-02'), 'AMIC');
   // recipients keep letter+digit names
   assert.equal(normalizeMerchantKey('4F SPORT', ''), '4F SPORT');
 });

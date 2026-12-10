@@ -107,11 +107,27 @@ async function callLlm(cfg: LlmConfig, prompt: string, jsonMode: boolean): Promi
     body: JSON.stringify({
       model: cfg.model,
       temperature: 0,
+      // reasoning models burn most of a free tokens/minute quota on thinking; this task needs little
+      ...(/gpt-oss/i.test(cfg.model) ? { reasoning_effort: 'low' } : {}),
       ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
       messages: [{ role: 'user', content: prompt }],
     }),
     signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
   });
+}
+
+/** Provider rate limit: passed to the client as 429 + retryAfterSec so it waits and retries. */
+class RateLimitError extends Error {
+  readonly retryAfterSec: number;
+  constructor(body: string, retryAfterHeader: string | null) {
+    super(`LLM rate limit: ${body.slice(0, 200)}`);
+    // Groq: "Please try again in 12.34s" in the body, retry-after header in seconds
+    const fromBody = /try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s/i.exec(body);
+    const seconds = fromBody
+      ? Number(fromBody[1] ?? 0) * 3600 + Number(fromBody[2] ?? 0) * 60 + Number(fromBody[3])
+      : Number(retryAfterHeader);
+    this.retryAfterSec = Number.isFinite(seconds) && seconds > 0 ? seconds : 20;
+  }
 }
 
 async function categorizeBatch(cfg: LlmConfig, items: LlmTxInput[], categories: string[]): Promise<Record<string, string>> {
@@ -128,6 +144,9 @@ async function categorizeBatch(cfg: LlmConfig, items: LlmTxInput[], categories: 
   if (response.status === 400) {
     // Some OpenAI-compatible servers reject response_format; the prompt already demands JSON
     response = await callLlm(cfg, prompt, false);
+  }
+  if (response.status === 429) {
+    throw new RateLimitError(await response.text(), response.headers.get('retry-after'));
   }
   if (!response.ok) {
     throw new Error(`LLM HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
@@ -249,6 +268,12 @@ app.post('/api/llm/categorize', async (req, res) => {
     try {
       Object.assign(assignments, await categorizeBatch(cfg, items.slice(i, i + LLM_BATCH_SIZE), categories));
     } catch (err) {
+      if (err instanceof RateLimitError && Object.keys(assignments).length === 0 && errors.length === 0) {
+        // nothing done yet in this request: let the client wait and resend the same batch
+        console.warn(`LLM rate limit, client asked to retry in ${err.retryAfterSec}s`);
+        if (!clientGone) res.status(429).json({ error: 'rate limit', retryAfterSec: err.retryAfterSec });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       console.error('LLM batch failed:', message);
       errors.push(message);

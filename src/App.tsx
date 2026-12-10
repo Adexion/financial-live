@@ -349,14 +349,19 @@ export default function App() {
   };
 
   /** Accepted AI suggestions: applied and remembered as rules, so the LLM is asked once per merchant. */
-  const handleApplyAiCategories = (assignments: Record<string, string>) => {
+  const handleApplyAiCategories = (assignments: Record<string, string>, checkedIds: string[] = []) => {
+    const checked = new Set(checkedIds);
     setDbState((prev) => {
       let rules = prev.userRules ?? [];
       const manualPatterns = new Set(rules.filter((r) => r.source === 'manual').map((r) => r.pattern));
       const transactions = prev.transactions.map((t) => {
         const category = assignments[t.id];
         // Only touch what is still uncategorized: a manual change made while the model was thinking wins
-        if (!category || category === t.category || t.category !== AI_CANDIDATE_CATEGORY) return t;
+        if (t.category !== AI_CANDIDATE_CATEGORY) return t;
+        if (!category || category === t.category) {
+          // the model looked at it and had no better idea: do not send it again next time
+          return checked.has(t.id) && !t.aiChecked ? { ...t, aiChecked: true } : t;
+        }
         const key = normalizeMerchantKey(t.recipient, t.title);
         if (!manualPatterns.has(key)) rules = upsertUserRule(rules, key, category, 'ai');
         return withCategory(t, category);

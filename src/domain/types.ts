@@ -24,6 +24,7 @@ export interface Transaction {
   accountType?: 'CHECKING' | 'SAVINGS' | 'DEPOSIT';
   notes?: string;
   receipt?: ReceiptData; // Attached fiscal receipt with itemized breakdown and leakage audit
+  aiChecked?: boolean; // AI already looked at it and kept "Inne Wydatki": not sent again
 }
 
 export type ReceiptItemCategory = 

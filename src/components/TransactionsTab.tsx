@@ -23,7 +23,7 @@ import { formatGrosze, parsePlnToGrosze } from '../domain/types.ts';
 import { parseBankCsv, decodeCsvBytes } from '../domain/csvParser.ts';
 import { sha256 } from '../domain/sha256.ts';
 import { aiCategorize } from '../services/serverApi.ts';
-import { AI_CANDIDATE_CATEGORY } from '../domain/categorizer.ts';
+import { AI_CANDIDATE_CATEGORY, normalizeMerchantKey } from '../domain/categorizer.ts';
 import { ReceiptAuditModal } from './ReceiptAuditModal.tsx';
 
 interface TransactionsTabProps {
@@ -36,7 +36,7 @@ interface TransactionsTabProps {
   initialCategoryFilter?: string | null;
   /** Model name when the server has an LLM configured, otherwise null (button hidden) */
   aiModel?: string | null;
-  onApplyAiCategories?: (assignments: Record<string, string>) => void;
+  onApplyAiCategories?: (assignments: Record<string, string>, checkedIds: string[]) => void;
 }
 
 const AI_BATCH_SIZE = 40;
@@ -54,7 +54,10 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 }) => {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
-  const aiCandidates = transactions.filter((t) => t.category === AI_CANDIDATE_CATEGORY && !t.isInternalTransfer);
+  // Already checked by the AI (it kept "Inne Wydatki") are not sent again on the next click
+  const aiCandidates = transactions.filter(
+    (t) => t.category === AI_CANDIDATE_CATEGORY && !t.isInternalTransfer && !t.aiChecked
+  );
 
   const handleAiCategorize = async () => {
     if (!onApplyAiCategories || aiCandidates.length === 0) return;
@@ -63,13 +66,37 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
     let assigned = 0;
     try {
       const names = categories.map((c) => c.name);
+      // One representative per merchant: 30 Żabka payments cost one AI line, not 30
+      const groups = new Map<string, Transaction[]>();
+      for (const t of aiCandidates) {
+        // sign in the key: a refund (+) and a purchase (−) at one merchant are judged separately
+        const merchant = normalizeMerchantKey(t.recipient, t.title);
+        const key = merchant ? `${merchant}|${Math.sign(t.amountInGrosze)}` : `id:${t.id}`;
+        groups.set(key, [...(groups.get(key) ?? []), t]);
+      }
+      const membersOf = new Map([...groups.values()].map((g) => [g[0].id, g]));
+      const representatives = [...groups.values()].map((g) => g[0]);
+      let progress = `AI: 0/${representatives.length} sprzedawców sprawdzonych`;
+      const expand = (ids: string[]) => ids.flatMap((id) => (membersOf.get(id) ?? []).map((m) => m.id));
+
       // Each batch is applied as soon as it arrives, so a later failure keeps earlier results
-      const { errors } = await aiCategorize(aiCandidates, names, AI_BATCH_SIZE, (batch, done) => {
-        const changed = Object.entries(batch).filter(([, cat]) => cat !== AI_CANDIDATE_CATEGORY);
-        assigned += changed.length;
-        onApplyAiCategories(Object.fromEntries(changed));
-        setAiMessage(`AI: ${done}/${aiCandidates.length} sprawdzonych, przypisano ${assigned}…`);
-      });
+      const { errors } = await aiCategorize(
+        representatives,
+        names,
+        AI_BATCH_SIZE,
+        (batch, checkedIds, done) => {
+          const changed: Record<string, string> = {};
+          for (const [id, cat] of Object.entries(batch)) {
+            if (cat === AI_CANDIDATE_CATEGORY) continue;
+            for (const memberId of expand([id])) changed[memberId] = cat;
+          }
+          assigned += Object.keys(changed).length;
+          onApplyAiCategories(changed, expand(checkedIds));
+          progress = `AI: ${done}/${representatives.length} sprzedawców sprawdzonych, przypisano ${assigned} transakcji`;
+          setAiMessage(`${progress}…`);
+        },
+        (seconds) => setAiMessage(`${progress} — limit darmowego planu, czekam ${seconds} s…`)
+      );
       setAiMessage(
         `AI przypisało ${assigned} z ${aiCandidates.length} transakcji` +
           (errors.length ? ` (błędy: ${errors.length}, szczegóły w logu add-onu)` : '')

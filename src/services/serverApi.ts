@@ -65,15 +65,25 @@ export interface AiCategorizeResult {
   errors: string[];
 }
 
-/** One request per batch, so a slow local model never hits the ingress/browser timeout. */
+const MAX_RATE_LIMIT_WAITS = 15;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * One request per batch, so a slow local model never hits the ingress/browser timeout.
+ * A provider rate limit (HTTP 429, e.g. Groq free tier tokens/minute) is waited out and the
+ * same batch retried, so one click goes through a whole year of transactions.
+ * onBatch gets the batch's assignments and the IDs the model actually looked at.
+ */
 export async function aiCategorize(
   transactions: Transaction[],
   categoryNames: string[],
   batchSize: number,
-  onBatch: (assignments: Record<string, string>, done: number) => void
+  onBatch: (assignments: Record<string, string>, checkedIds: string[], done: number) => void,
+  onWait: (seconds: number) => void = () => {}
 ): Promise<AiCategorizeResult> {
   const all: AiCategorizeResult = { assignments: {}, errors: [] };
-  for (let i = 0; i < transactions.length; i += batchSize) {
+  let waits = 0;
+  for (let i = 0; i < transactions.length; ) {
     const batch = transactions.slice(i, i + batchSize);
     const res = await fetch(apiUrl('llm/categorize'), {
       method: 'POST',
@@ -88,14 +98,31 @@ export async function aiCategorize(
         })),
       }),
     });
+    if (res.status === 429 && waits < MAX_RATE_LIMIT_WAITS) {
+      const body = await res.json().catch(() => ({}));
+      const requested = Math.ceil(Number(body.retryAfterSec) || 20);
+      if (requested > 70) {
+        // daily / hourly quota: waiting in a busy button makes no sense
+        throw new Error(`limit dzienny dostawcy AI, spróbuj ponownie za ok. ${Math.ceil(requested / 60)} min`);
+      }
+      const seconds = Math.max(requested, 3);
+      waits++;
+      onWait(seconds);
+      await sleep(seconds * 1000);
+      continue; // same batch again
+    }
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.error || `HTTP ${res.status}`);
     }
+    waits = 0;
     const result = (await res.json()) as AiCategorizeResult;
     Object.assign(all.assignments, result.assignments);
     all.errors.push(...result.errors);
-    onBatch(result.assignments, Math.min(i + batchSize, transactions.length));
+    i += batch.length;
+    // the server returns only known IDs with an allowed category (incl. "Inne Wydatki"): exactly
+    // what the model really classified; lines it skipped stay unchecked and are sent next time
+    onBatch(result.assignments, Object.keys(result.assignments), i);
   }
   return all;
 }

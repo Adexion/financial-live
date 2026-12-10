@@ -228,6 +228,7 @@ const MERCHANT_STOPWORDS = new Set([
   'BLIK', 'TRANSAKCJA', 'PRZELEW', 'NR', 'REF', 'PL', 'POL', 'POLSKA', 'SP', 'Z', 'O', 'OO', 'SA',
   'WWW', 'COM', 'PAYU', 'PAYPRO', 'DOTPAY', 'TPAY', 'PRZELEWY24', 'OPERACJA', 'TYTUŁ', 'TYTUL',
   'PAYPAL', 'SPÓŁKA', 'SPOLKA', 'AKCYJNA', 'UL',
+  'CRV', // Curve card prefix ("CRV*AMIC"): the merchant follows it
   // generic shop nouns: "STACJA PALIW ORLEN" must key on ORLEN, "SKLEP SPOZYWCZY" alone on nothing
   'STACJA', 'PALIW', 'PALIWA', 'SKLEP', 'SPOZYWCZY', 'SPOŻYWCZY', 'KIOSK', 'ZWROT', 'APTEKA', 'MARKET',
 ]);
@@ -304,8 +305,10 @@ export function flagsForCategory(category: string): Omit<CategorizationResult, '
 /** Returns a copy of the transaction moved to another category, with consistent flags. */
 export function withCategory(tx: Transaction, category: string): Transaction {
   const flags = flagsForCategory(category);
+  // a category change (manual or rule) resets the AI marker: back in "Inne" it may be asked again
+  const { aiChecked: _aiChecked, ...rest } = tx;
   return {
-    ...tx,
+    ...rest,
     category,
     ...flags,
     accountType: flags.isSavingsDeposit ? 'SAVINGS' : tx.accountType === 'SAVINGS' ? 'CHECKING' : tx.accountType,
