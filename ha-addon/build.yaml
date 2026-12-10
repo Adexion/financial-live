@@ -1,4 +1,4 @@
 args:
   FINGUARD_REPO: https://github.com/Adexion/financial-live
   # Pinned to the git tag matching `version` in config.yaml: the installed code always equals the advertised version
-  FINGUARD_REF: v1.6.0
+  FINGUARD_REF: v1.7.0

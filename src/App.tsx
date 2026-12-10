@@ -554,9 +554,8 @@ export default function App() {
           <ForecastTab
             transactions={dbState.transactions}
             categories={dbState.categories}
-            b2bProfile={dbState.b2bProfile}
+            month={selectedMonth}
             onUpdateCategories={handleUpdateCategories}
-            onImportTransactions={handleImportTransactions}
           />
         )}
 

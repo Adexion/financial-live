@@ -135,28 +135,6 @@ export interface FinancialAnomaly {
   relatedTransactionIds: string[];
 }
 
-export interface MonthlyForecast {
-  targetMonth: string; // YYYY-MM
-  layer1FixedCostsGrosze: number;
-  layer1B2BTaxesGrosze: number;
-  layer1ZusGrosze: number;
-  layer1TotalGrosze: number;
-  layer2RareAnnualGrosze: number;
-  layer3TrendLifeCostsGrosze: number;
-  layer3PlannedLifeCostsGrosze: number;
-  totalTrendForecastGrosze: number;
-  totalPlannedForecastGrosze: number;
-  potentialSavingsGrosze: number;
-  upcomingObligations: Array<{
-    date: string;
-    dayOfMonth: number;
-    title: string;
-    amountGrosze: number;
-    category: string;
-    isTax: boolean;
-  }>;
-}
-
 export interface BackupMetadata {
   version: number;
   createdAt: string;

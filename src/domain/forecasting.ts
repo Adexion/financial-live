@@ -1,201 +1,143 @@
-import type { Transaction, CategoryContract, MonthlyForecast, B2BProfile } from './types.ts';
-import { calculateB2BMonthlySummary } from './b2bCalculator.ts';
+import type { CategoryContract, Transaction } from './types.ts';
 
 /**
- * Counts weekend days (Saturdays and Sundays) in a given year and month (1-12)
+ * Next-month forecast from the user's own recent months: per category, the average NET spending
+ * (expenses minus refunds) of the last complete months in the data. No extrapolation of a running
+ * month and no sums over the whole history.
  */
-export function countWeekendDays(year: number, month1Indexed: number): number {
-  const daysInMonth = new Date(year, month1Indexed, 0).getDate();
-  let weekends = 0;
-  for (let day = 1; day <= daysInMonth; day++) {
-    const d = new Date(year, month1Indexed - 1, day);
-    const dayOfWeek = d.getDay(); // 0 is Sunday, 6 is Saturday
-    if (dayOfWeek === 0 || dayOfWeek === 6) {
-      weekends++;
-    }
-  }
-  return weekends;
+
+export type ForecastGroup = 'FIXED' | 'LOANS' | 'TAXES' | 'LIFE';
+
+export const FORECAST_GROUP_LABELS: Record<ForecastGroup, string> = {
+  FIXED: 'Rachunki i abonamenty',
+  LOANS: 'Raty i kredyty',
+  TAXES: 'ZUS, podatki i firma',
+  LIFE: 'Życie codzienne',
+};
+
+/** Money moved between own accounts or received: not a cost to forecast. */
+const NOT_A_COST = new Set(['Przelew Wewnętrzny', 'Konto Oszczędnościowe & Lokaty', 'Przychody / B2B']);
+
+export function forecastGroupOf(category: string): ForecastGroup {
+  if (category === 'Koszty Stałe i Abonamenty') return 'FIXED';
+  if (category === 'Raty i Kredyty') return 'LOANS';
+  if (category === 'Podatki i Opłaty Bankowe' || category === 'Koszty Firmowe (JDG)') return 'TAXES';
+  return 'LIFE';
 }
 
-/**
- * Calculates median of an array of numbers
- */
-export function calculateMedian(numbers: number[]): number {
-  if (numbers.length === 0) return 0;
-  const sorted = [...numbers].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 !== 0 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+export interface CategoryForecast {
+  category: string;
+  group: ForecastGroup;
+  /** net spending per history month, aligned with ForecastResult.historyMonths */
+  monthlyGrosze: number[];
+  averageGrosze: number;
+  /** spent so far in the running month (null when the selected month is already complete) */
+  currentMonthGrosze: number | null;
+  /** user's own plan for this category, if set */
+  planGrosze: number | null;
 }
 
+export interface ForecastResult {
+  targetMonth: string; // YYYY-MM
+  historyMonths: string[]; // oldest first
+  runningMonth: string | null; // selected month when it is not over yet
+  rows: CategoryForecast[];
+  groupTotals: Record<ForecastGroup, { averageGrosze: number; planGrosze: number }>;
+  incomeAverageGrosze: number;
+  totalAverageGrosze: number;
+  totalPlanGrosze: number;
+}
+
+const shiftMonth = (month: string, delta: number): string => {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1, 12);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const localMonth = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+
 /**
- * Generates 4-layer prediction for the upcoming month
+ * @param month the month the user is looking at (YYYY-MM); the forecast is for the month after it
+ * @param now   today (tests pass a fixed date)
  */
-export function generateMonthlyForecast(
+export function buildForecast(
   transactions: Transaction[],
   categories: CategoryContract[],
-  b2bProfile: B2BProfile,
-  referenceDateStr?: string
-): MonthlyForecast {
-  const refDate = referenceDateStr ? new Date(referenceDateStr) : new Date();
-  
-  // Target next month
-  let nextYear = refDate.getFullYear();
-  let nextMonth0Indexed = refDate.getMonth() + 1;
-  if (nextMonth0Indexed > 11) {
-    nextMonth0Indexed = 0;
-    nextYear++;
-  }
-  const nextMonth1Indexed = nextMonth0Indexed + 1;
-  const targetMonthStr = `${nextYear}-${String(nextMonth1Indexed).padStart(2, '0')}`;
+  month: string,
+  now: Date = new Date(),
+  historyLength = 3
+): ForecastResult {
+  const runningMonth = month >= localMonth(now) ? month : null;
+  const monthsWithData = new Set(transactions.map((t) => t.date.slice(0, 7)));
+  // complete months only: a running month would understate every category
+  const lastComplete = runningMonth ? shiftMonth(month, -1) : month;
+  const historyMonths = Array.from({ length: historyLength }, (_, i) => shiftMonth(lastComplete, -i))
+    .filter((m) => monthsWithData.has(m))
+    .reverse();
 
-  // Current month string
-  const currentMonthStr = `${refDate.getFullYear()}-${String(refDate.getMonth() + 1).padStart(2, '0')}`;
-
-  // 1. LAYER 1: Certain Fixed Costs + B2B Taxes & ZUS
-  // Group fixed costs by recipient to find repeating active subscriptions
-  const fixedCostTxs = transactions.filter(t => (t.isFixedCost || t.category === 'Koszty Stałe i Abonamenty') && t.amountInGrosze < 0);
-  const latestFixedByRecipient = new Map<string, number>();
-  for (const t of fixedCostTxs) {
-    const key = t.recipient.trim();
-    latestFixedByRecipient.set(key, Math.abs(t.amountInGrosze));
-  }
-  let layer1FixedCostsGrosze = 0;
-  latestFixedByRecipient.forEach(amt => {
-    layer1FixedCostsGrosze += amt;
-  });
-
-  // Calculate current month's B2B taxes due next month (VAT + PIT + ZUS)
-  const b2bCurrentMonth = calculateB2BMonthlySummary(transactions, b2bProfile, currentMonthStr);
-  const layer1B2BTaxesGrosze = b2bCurrentMonth.vatOutputGrosze + b2bCurrentMonth.pitDueGrosze;
-  const layer1ZusGrosze = b2bCurrentMonth.zusDueGrosze;
-  const layer1TotalGrosze = layer1FixedCostsGrosze + layer1B2BTaxesGrosze + layer1ZusGrosze;
-
-  // 2. LAYER 2: Rare / Annual Expenses due next month
-  let layer2RareAnnualGrosze = 0;
-  for (const cat of categories) {
-    if (cat.isAnnualOrRare && cat.annualDueMonth === nextMonth1Indexed && cat.annualEstimatedGrosze) {
-      layer2RareAnnualGrosze += cat.annualEstimatedGrosze;
+  const netByCategoryMonth = new Map<string, Map<string, number>>();
+  let incomeTotal = 0;
+  for (const t of transactions) {
+    const m = t.date.slice(0, 7);
+    const inHistory = historyMonths.includes(m);
+    if (!inHistory && m !== runningMonth) continue;
+    if (t.isInternalTransfer) continue;
+    if (t.category === 'Przychody / B2B') {
+      if (inHistory && t.amountInGrosze > 0) incomeTotal += t.amountInGrosze;
+      continue;
     }
+    if (NOT_A_COST.has(t.category)) continue;
+    const perMonth = netByCategoryMonth.get(t.category) ?? new Map<string, number>();
+    // expenses are negative; refunds in the same category reduce the cost
+    perMonth.set(m, (perMonth.get(m) ?? 0) - t.amountInGrosze);
+    netByCategoryMonth.set(t.category, perMonth);
   }
 
-  // 3. LAYER 3: Life Costs in 2 Parallel Scenarios
-  // Compute median transaction amount per category from historical life costs
-  const lifeCostTxs = transactions.filter(t => 
-    t.amountInGrosze < 0 && 
-    !t.isInternalTransfer && 
-    !t.isFixedCost && 
-    !t.isB2BCost &&
-    t.category !== 'Koszty Stałe i Abonamenty' &&
-    t.category !== 'Koszty Firmowe (JDG)'
+  const order = new Map(categories.map((c, i) => [c.name, i]));
+  const planOf = new Map(categories.map((c) => [c.name, c.customTargetBudgetGrosze]));
+  const rows: CategoryForecast[] = [];
+  for (const [category, perMonth] of netByCategoryMonth) {
+    const monthlyGrosze = historyMonths.map((m) => Math.max(0, perMonth.get(m) ?? 0));
+    const averageGrosze = historyMonths.length
+      ? Math.round(monthlyGrosze.reduce((s, v) => s + v, 0) / historyMonths.length)
+      : 0;
+    const currentMonthGrosze = runningMonth ? Math.max(0, perMonth.get(runningMonth) ?? 0) : null;
+    if (averageGrosze === 0 && !currentMonthGrosze) continue;
+    const plan = planOf.get(category);
+    rows.push({
+      category,
+      group: forecastGroupOf(category),
+      monthlyGrosze,
+      averageGrosze,
+      currentMonthGrosze,
+      planGrosze: typeof plan === 'number' && plan >= 0 ? plan : null,
+    });
+  }
+  rows.sort(
+    (a, b) => (order.get(a.category) ?? 999) - (order.get(b.category) ?? 999) || b.averageGrosze - a.averageGrosze
   );
 
-  const amountsByCategory = new Map<string, number[]>();
-  for (const t of lifeCostTxs) {
-    const list = amountsByCategory.get(t.category) || [];
-    list.push(Math.abs(t.amountInGrosze));
-    amountsByCategory.set(t.category, list);
+  const groupTotals = {
+    FIXED: { averageGrosze: 0, planGrosze: 0 },
+    LOANS: { averageGrosze: 0, planGrosze: 0 },
+    TAXES: { averageGrosze: 0, planGrosze: 0 },
+    LIFE: { averageGrosze: 0, planGrosze: 0 },
+  } satisfies ForecastResult['groupTotals'];
+  for (const r of rows) {
+    groupTotals[r.group].averageGrosze += r.averageGrosze;
+    groupTotals[r.group].planGrosze += r.planGrosze ?? r.averageGrosze;
   }
-
-  // Scenario Planowy: user contract limit * median purchase amount
-  let layer3PlannedLifeCostsGrosze = 0;
-  for (const cat of categories) {
-    if (cat.type !== 'LIFE_COST') continue;
-    const catAmounts = amountsByCategory.get(cat.name) || amountsByCategory.get(cat.id) || [];
-    const medianAmt = catAmounts.length > 0 ? calculateMedian(catAmounts) : 10000; // default 100 zł
-    const plannedCount = cat.maxMonthlyOccurrences || 4;
-    layer3PlannedLifeCostsGrosze += (plannedCount * medianAmt);
-  }
-
-  // Scenario Trend: weighted historical average adjusted for number of weekends
-  // Current month's pace adjusted by weekend ratio
-  const nextMonthWeekends = countWeekendDays(nextYear, nextMonth1Indexed);
-  const baselineWeekends = 8; // standard 4 weekends = 8 days
-  const weekendMultiplier = 1 + ((nextMonthWeekends - baselineWeekends) * 0.035); // each extra weekend day adds ~3.5% leisure spending
-
-  // Sum recent life costs
-  const recentMonthSums: number[] = [];
-  const currentMonthLifeSum = transactions
-    .filter(t => t.date.startsWith(currentMonthStr) && t.amountInGrosze < 0 && !t.isInternalTransfer && !t.isFixedCost && !t.isB2BCost)
-    .reduce((sum, t) => sum + Math.abs(t.amountInGrosze), 0);
-  
-  // Annualize/project full current month
-  const dayOfMonth = Math.max(1, refDate.getDate());
-  const daysInCurrentMonth = new Date(refDate.getFullYear(), refDate.getMonth() + 1, 0).getDate();
-  const projectedCurrentMonthLife = Math.round((currentMonthLifeSum / dayOfMonth) * daysInCurrentMonth);
-  recentMonthSums.push(projectedCurrentMonthLife);
-
-  const baseTrendLife = recentMonthSums[0] || (layer3PlannedLifeCostsGrosze * 1.2);
-  const layer3TrendLifeCostsGrosze = Math.round(baseTrendLife * weekendMultiplier);
-
-  // Totals
-  const totalTrendForecastGrosze = layer1TotalGrosze + layer2RareAnnualGrosze + layer3TrendLifeCostsGrosze;
-  const totalPlannedForecastGrosze = layer1TotalGrosze + layer2RareAnnualGrosze + layer3PlannedLifeCostsGrosze;
-  const potentialSavingsGrosze = Math.max(0, totalTrendForecastGrosze - totalPlannedForecastGrosze);
-
-  // Calendar of upcoming obligations
-  const upcomingObligations = [
-    {
-      date: `${targetMonthStr}-10`,
-      dayOfMonth: 10,
-      title: 'Składka ZUS (Wirtualna Rezerwa B2B)',
-      amountGrosze: layer1ZusGrosze,
-      category: 'Podatki i Składki',
-      isTax: true,
-    },
-    {
-      date: `${targetMonthStr}-20`,
-      dayOfMonth: 20,
-      title: 'Zaliczka na podatek dochodowy PIT',
-      amountGrosze: b2bCurrentMonth.pitDueGrosze,
-      category: 'Podatki i Składki',
-      isTax: true,
-    },
-    {
-      date: `${targetMonthStr}-25`,
-      dayOfMonth: 25,
-      title: 'Podatek VAT (JPK_V7)',
-      amountGrosze: b2bCurrentMonth.vatOutputGrosze,
-      category: 'Podatki i Składki',
-      isTax: true,
-    },
-    {
-      date: `${targetMonthStr}-01`,
-      dayOfMonth: 1,
-      title: 'Suma abonamentów i kosztów stałych',
-      amountGrosze: layer1FixedCostsGrosze,
-      category: 'Koszty Stałe i Abonamenty',
-      isTax: false,
-    },
-  ].filter(o => o.amountGrosze > 0).sort((a, b) => a.dayOfMonth - b.dayOfMonth);
+  const totalAverageGrosze = rows.reduce((s, r) => s + r.averageGrosze, 0);
+  const totalPlanGrosze = rows.reduce((s, r) => s + (r.planGrosze ?? r.averageGrosze), 0);
 
   return {
-    targetMonth: targetMonthStr,
-    layer1FixedCostsGrosze,
-    layer1B2BTaxesGrosze,
-    layer1ZusGrosze,
-    layer1TotalGrosze,
-    layer2RareAnnualGrosze,
-    layer3TrendLifeCostsGrosze,
-    layer3PlannedLifeCostsGrosze,
-    totalTrendForecastGrosze,
-    totalPlannedForecastGrosze,
-    potentialSavingsGrosze,
-    upcomingObligations,
+    targetMonth: shiftMonth(month, 1),
+    historyMonths,
+    runningMonth,
+    rows,
+    groupTotals,
+    incomeAverageGrosze: historyMonths.length ? Math.round(incomeTotal / historyMonths.length) : 0,
+    totalAverageGrosze,
+    totalPlanGrosze,
   };
-}
-
-/**
- * Interactive Cadence Simulator:
- * Computes how much the user saves next month by adjusting frequency sliders.
- */
-export function simulateCategoryCadenceSavings(
-  categoryName: string,
-  newMonthlyFrequency: number,
-  contractFrequency: number,
-  medianExpenseGrosze: number
-): { savedGrosze: number; newTotalGrosze: number } {
-  const diffOccurrences = Math.max(0, contractFrequency - newMonthlyFrequency);
-  const savedGrosze = diffOccurrences * medianExpenseGrosze;
-  const newTotalGrosze = newMonthlyFrequency * medianExpenseGrosze;
-  return { savedGrosze, newTotalGrosze };
 }

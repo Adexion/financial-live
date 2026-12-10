@@ -206,6 +206,38 @@ test('cadence guard: purchase date from the card title, compared with the own no
   assert.equal(calm.find((a) => a.categoryName === 'Dom i Remont'), undefined);
 });
 
+test('forecast = per-category average of complete months, running month not extrapolated', async () => {
+  const { buildForecast } = await import('./forecasting.ts');
+  const txs = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-08-10;BIEDRONKA;zakupy;-5000,00
+2026-09-10;BIEDRONKA;zakupy;-300,00
+2026-10-10;BIEDRONKA;zakupy;-600,00
+2026-10-12;BIEDRONKA;zwrot;100,00
+2026-11-10;BIEDRONKA;zakupy;-900,00
+2026-11-11;TAURON;prąd;-250,00
+2026-11-15;Klient Sp. z o.o.;Faktura FV/11;10000,00
+2026-12-03;BIEDRONKA;zakupy;-1200,00`).transactions.map((t) =>
+    t.title === 'zwrot' ? { ...t, category: 'Supermarkety', isRefund: true } : t.title.startsWith('Faktura') ? { ...t, category: 'Przychody / B2B' } : t
+  );
+  const f = buildForecast(txs, DEFAULT_CATEGORIES, '2026-12', new Date(2026, 11, 10, 12));
+  assert.equal(f.targetMonth, '2027-01');
+  assert.deepEqual(f.historyMonths, ['2026-09', '2026-10', '2026-11']); // August is outside the window
+  const shop = f.rows.find((r) => r.category === 'Supermarkety');
+  assert.deepEqual(shop?.monthlyGrosze, [30000, 50000, 90000]); // the refund lowers October
+  assert.equal(shop?.averageGrosze, Math.round(170000 / 3));
+  assert.equal(shop?.currentMonthGrosze, 120000); // December so far, not ×3
+  assert.equal(f.rows.find((r) => r.category === 'Koszty Stałe i Abonamenty')?.group, 'FIXED');
+  assert.equal(f.incomeAverageGrosze, Math.round(1000000 / 3));
+
+  // a plan replaces the average in the totals
+  const cats = DEFAULT_CATEGORIES.map((c) => (c.name === 'Supermarkety' ? { ...c, customTargetBudgetGrosze: 40000 } : c));
+  const planned = buildForecast(txs, cats, '2026-12', new Date(2026, 11, 10, 12));
+  assert.equal(planned.totalPlanGrosze, 40000 + Math.round(25000 / 3));
+
+  // a past month is complete: it is part of its own history
+  assert.deepEqual(buildForecast(txs, DEFAULT_CATEGORIES, '2026-11', new Date(2026, 11, 10, 12)).historyMonths, ['2026-09', '2026-10', '2026-11']);
+});
+
 test('monthly ZUS is detected from transfers, corrections ignored', async () => {
   const { detectMonthlyZus } = await import('./b2bCalculator.ts');
   const txs = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
