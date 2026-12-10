@@ -386,10 +386,10 @@ export const ForecastTab: React.FC<ForecastTabProps> = ({
       if (!buffer) return;
 
       const bytes = new Uint8Array(buffer as ArrayBuffer);
-      const { text } = decodeCsvBytes(bytes);
-      
+      const { text, encoding } = decodeCsvBytes(bytes);
+
       const existingIds = new Set(transactions.map((t) => t.id));
-      const result = parseBankCsv(text, existingIds);
+      const result = parseBankCsv(text, existingIds, encoding);
 
       if (result.transactions.length > 0) {
         onImportTransactions(result.transactions);

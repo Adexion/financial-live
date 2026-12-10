@@ -1,0 +1,4 @@
+# Home Assistant add-on repository: Settings -> Apps -> Store -> ⋮ -> Repositories -> paste the GitHub URL
+name: FinGuard
+url: https://github.com/Adexion/financial-live
+maintainer: Adexion

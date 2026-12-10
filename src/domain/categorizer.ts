@@ -1,4 +1,4 @@
-import type { Transaction, CategoryContract } from './types.ts';
+import type { Transaction, CategoryContract, UserCategoryRule } from './types.ts';
 
 
 export interface CategorizationResult {
@@ -203,6 +203,102 @@ const B2B_COSTS_KEYWORDS = [
   'DOMENA',
 ];
 
+const WORD_CHARS = 'A-Z0-9ĄĆĘŁŃÓŚŹŻ';
+const keywordRegexCache = new Map<string, RegExp>();
+
+/**
+ * Keyword match on word boundaries: the keyword must start a word, and short keywords (<= 4 chars)
+ * must also end one. Prevents 'ING' matching "PARKING", 'OBI' matching "MOBILE",
+ * 'ACTION' matching "TRANSACTION", 'OKO'/'CEL' matching inside unrelated words.
+ */
+export function hasKeyword(upperText: string, keyword: string): boolean {
+  let re = keywordRegexCache.get(keyword);
+  if (!re) {
+    const kw = keyword.trim().toUpperCase();
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rightBoundary = kw.length <= 4 ? `(?![${WORD_CHARS}])` : '';
+    re = new RegExp(`(?<![${WORD_CHARS}])${escaped}${rightBoundary}`);
+    keywordRegexCache.set(keyword, re);
+  }
+  return re.test(upperText);
+}
+
+const MERCHANT_STOPWORDS = new Set([
+  'ZAKUP', 'PRZY', 'UŻYCIU', 'UZYCIU', 'KARTY', 'KARTA', 'KARTĄ','PŁATNOŚĆ', 'PLATNOSC',
+  'BLIK', 'TRANSAKCJA', 'PRZELEW', 'NR', 'REF', 'PL', 'POL', 'POLSKA', 'SP', 'Z', 'O', 'OO', 'SA',
+  'WWW', 'COM', 'PAYU', 'PAYPRO', 'DOTPAY', 'TPAY', 'PRZELEWY24', 'OPERACJA', 'TYTUŁ', 'TYTUL',
+]);
+const MISSING_RECIPIENT = 'Brak danych odbiorcy';
+
+/** Transactions in this category are the ones offered to the AI. */
+export const AI_CANDIDATE_CATEGORY = 'Inne Wydatki';
+
+/** Merchants whose built-in rule depends on the amount: a single learned category would break it. */
+const AMOUNT_CONDITIONAL_MERCHANTS = ['APTEKA SĄSIEDZKA', 'APTEKA SASIEDZKA'];
+
+/**
+ * Stable merchant key used by learned rules: first two meaningful words of the RECIPIENT,
+ * without numbers and payment-gateway noise. Returns '' (= do not learn) when there is no
+ * recipient: titles like "Płatność web - kod mobilny" or "Przelew na telefon" are generic and a
+ * rule learned from them would recategorize unrelated payments.
+ */
+export function normalizeMerchantKey(recipient: string, _title: string = ''): string {
+  if (!recipient || recipient === MISSING_RECIPIENT) return '';
+  const upper = recipient.toUpperCase();
+  if (AMOUNT_CONDITIONAL_MERCHANTS.some((m) => upper.includes(m))) return '';
+  const tokens = upper
+    .split(new RegExp(`[^${WORD_CHARS}]+`))
+    .filter((t) => t.length >= 2 && !/^\d+$/.test(t) && !MERCHANT_STOPWORDS.has(t));
+  return tokens.slice(0, 2).join(' ');
+}
+
+/** Derive behavioural flags from a category name (used for learned rules and manual edits). */
+export function flagsForCategory(category: string): Omit<CategorizationResult, 'category' | 'ruleMatched'> {
+  const isSavings = category === 'Konto Oszczędnościowe & Lokaty';
+  return {
+    isInternalTransfer: category === 'Przelew Wewnętrzny' || isSavings,
+    isFixedCost: category === 'Koszty Stałe i Abonamenty',
+    isCashWithdrawal: category === 'Wypłata gotówki z bankomatu',
+    isB2BCost: category === 'Koszty Firmowe (JDG)',
+    isSavingsDeposit: isSavings,
+    isSavingsInterest: false,
+  };
+}
+
+/** Returns a copy of the transaction moved to another category, with consistent flags. */
+export function withCategory(tx: Transaction, category: string): Transaction {
+  const flags = flagsForCategory(category);
+  return {
+    ...tx,
+    category,
+    ...flags,
+    accountType: flags.isSavingsDeposit ? 'SAVINGS' : tx.accountType === 'SAVINGS' ? 'CHECKING' : tx.accountType,
+    isRefund: tx.amountInGrosze > 0 && !flags.isInternalTransfer && category !== 'Przychody / B2B',
+  };
+}
+
+/** Applies learned user rules (they win over built-in keyword rules). */
+export function applyUserRules(transactions: Transaction[], rules: UserCategoryRule[] = []): Transaction[] {
+  if (rules.length === 0) return transactions;
+  const byPattern = new Map(rules.map((r) => [r.pattern, r.category]));
+  return transactions.map((tx) => {
+    const category = byPattern.get(normalizeMerchantKey(tx.recipient, tx.title));
+    return category && category !== tx.category ? withCategory(tx, category) : tx;
+  });
+}
+
+/** Adds or replaces the rule for a merchant key. Empty keys are ignored (nothing stable to learn). */
+export function upsertUserRule(
+  rules: UserCategoryRule[] = [],
+  pattern: string,
+  category: string,
+  source: UserCategoryRule['source']
+): UserCategoryRule[] {
+  if (!pattern) return rules;
+  const rest = rules.filter((r) => r.pattern !== pattern);
+  return [...rest, { pattern, category, source, createdAt: new Date().toISOString() }];
+}
+
 export function categorizeTransaction(
   recipient: string,
   title: string,
@@ -213,21 +309,21 @@ export function categorizeTransaction(
 
   // 1. Technical Internal Transfers check
   if (
-    combined.includes('PRZELEW WŁASNY') ||
-    combined.includes('PRZELEW WLASNY') ||
-    combined.includes('PRZELEW WEWNĘTRZNY WYCHODZĄCY') ||
-    combined.includes('PRZELEW WEWNETRZNY WYCHODZACY') ||
-    combined.includes('PRZELEW WEWNĘTRZNY') ||
-    combined.includes('PRZELEW WEWNETRZNY')
+    hasKeyword(combined,'PRZELEW WŁASNY') ||
+    hasKeyword(combined,'PRZELEW WLASNY') ||
+    hasKeyword(combined,'PRZELEW WEWNĘTRZNY WYCHODZĄCY') ||
+    hasKeyword(combined,'PRZELEW WEWNETRZNY WYCHODZACY') ||
+    hasKeyword(combined,'PRZELEW WEWNĘTRZNY') ||
+    hasKeyword(combined,'PRZELEW WEWNETRZNY')
   ) {
     // Check if transfer is to savings account
     if (
-      combined.includes('OSZCZĘDNOŚC') ||
-      combined.includes('OSZCZEDNOSC') ||
-      combined.includes('OKO') ||
-      combined.includes('CEL') ||
-      combined.includes('SKARBONKA') ||
-      combined.includes('LOKAT')
+      hasKeyword(combined,'OSZCZĘDNOŚC') ||
+      hasKeyword(combined,'OSZCZEDNOSC') ||
+      hasKeyword(combined,'OKO') ||
+      hasKeyword(combined,'CEL') ||
+      hasKeyword(combined,'SKARBONKA') ||
+      hasKeyword(combined,'LOKAT')
     ) {
       return {
         category: 'Konto Oszczędnościowe & Lokaty',
@@ -253,26 +349,26 @@ export function categorizeTransaction(
 
   // 1b. Direct Savings Account / Lokaty / Kapitalizacja Odsetek / Wyciągi oszczędnościowe
   if (
-    combined.includes('KONTO OSZCZĘDNOŚCIOWE') ||
-    combined.includes('KONTO OSZCZEDNOSCIOWE') ||
-    combined.includes('OTWARTE KONTO OSZCZĘDNOŚCIOWE') ||
-    combined.includes('RACHUNEK OSZCZĘDNOŚCIOWY') ||
-    combined.includes('RACHUNEK OSZCZEDNOSCIOWY') ||
-    combined.includes('MOJE CELE') ||
-    combined.includes('CEL OSZCZĘDNOŚCIOWY') ||
-    combined.includes('LOKATA') ||
-    combined.includes('KAPITALIZACJA ODSETEK') ||
-    combined.includes('ODSETKI OD WKŁADU') ||
-    combined.includes('AUTOOSZCZĘDZANIE') ||
-    combined.includes('AUTO-OSZCZĘDZANIE') ||
-    combined.includes('SMART SAVER') ||
-    combined.includes('SKARBONKA') ||
-    combined.includes('KONTO SYSTEMATYCZNE') ||
-    combined.includes('PODUSZKA FINANSOWA') ||
-    combined.includes('ZYSK Z LOKATY') ||
-    combined.includes('ROZLICZENIE ODSETEK')
+    hasKeyword(combined,'KONTO OSZCZĘDNOŚCIOWE') ||
+    hasKeyword(combined,'KONTO OSZCZEDNOSCIOWE') ||
+    hasKeyword(combined,'OTWARTE KONTO OSZCZĘDNOŚCIOWE') ||
+    hasKeyword(combined,'RACHUNEK OSZCZĘDNOŚCIOWY') ||
+    hasKeyword(combined,'RACHUNEK OSZCZEDNOSCIOWY') ||
+    hasKeyword(combined,'MOJE CELE') ||
+    hasKeyword(combined,'CEL OSZCZĘDNOŚCIOWY') ||
+    hasKeyword(combined,'LOKATA') ||
+    hasKeyword(combined,'KAPITALIZACJA ODSETEK') ||
+    hasKeyword(combined,'ODSETKI OD WKŁADU') ||
+    hasKeyword(combined,'AUTOOSZCZĘDZANIE') ||
+    hasKeyword(combined,'AUTO-OSZCZĘDZANIE') ||
+    hasKeyword(combined,'SMART SAVER') ||
+    hasKeyword(combined,'SKARBONKA') ||
+    hasKeyword(combined,'KONTO SYSTEMATYCZNE') ||
+    hasKeyword(combined,'PODUSZKA FINANSOWA') ||
+    hasKeyword(combined,'ZYSK Z LOKATY') ||
+    hasKeyword(combined,'ROZLICZENIE ODSETEK')
   ) {
-    const isInterest = combined.includes('KAPITALIZACJA') || combined.includes('ODSETKI') || combined.includes('ZYSK Z LOKATY');
+    const isInterest = hasKeyword(combined,'KAPITALIZACJA') || hasKeyword(combined,'ODSETKI') || hasKeyword(combined,'ZYSK Z LOKATY');
     return {
       category: 'Konto Oszczędnościowe & Lokaty',
       isInternalTransfer: !isInterest,
@@ -289,7 +385,7 @@ export function categorizeTransaction(
   // If recipient or description contains "Apteka Sąsiedzka" (or "Apteka Sasiedzka")
   // and expense is high and round (>= 1000 zł [100 000 groszy] and divisible by 100 zł [10 000 groszy], e.g. 1000, 2000, 4000 zł)
   // classify as "Wypłata gotówki z bankomatu". Smaller or non-round -> "Drogerie i Apteki".
-  if (combined.includes('APTEKA SĄSIEDZKA') || combined.includes('APTEKA SASIEDZKA')) {
+  if (hasKeyword(combined,'APTEKA SĄSIEDZKA') || hasKeyword(combined,'APTEKA SASIEDZKA')) {
     const isHighRound = absGrosze >= 100000 && absGrosze % 10000 === 0;
     if (isHighRound) {
       return {
@@ -314,7 +410,7 @@ export function categorizeTransaction(
 
   // 3. Fixed Costs & Subscriptions
   for (const kw of FIXED_COSTS_KEYWORDS) {
-    if (combined.includes(kw)) {
+    if (hasKeyword(combined,kw)) {
       return {
         category: 'Koszty Stałe i Abonamenty',
         isInternalTransfer: false,
@@ -328,7 +424,7 @@ export function categorizeTransaction(
 
   // 4. B2B Company Costs
   for (const kw of B2B_COSTS_KEYWORDS) {
-    if (combined.includes(kw)) {
+    if (hasKeyword(combined,kw)) {
       return {
         category: 'Koszty Firmowe (JDG)',
         isInternalTransfer: false,
@@ -343,16 +439,16 @@ export function categorizeTransaction(
   // 5. Living Costs by Keywords
   // Supermarkety (Biedronka, Lidl, Auchan, Kaufland, Dino, Żabka)
   if (
-    combined.includes('BIEDRONKA') ||
-    combined.includes('LIDL') ||
-    combined.includes('AUCHAN') ||
-    combined.includes('KAUFLAND') ||
-    combined.includes('DINO') ||
-    combined.includes('ŻABKA') ||
-    combined.includes('ZABKA') ||
-    combined.includes('CARREFOUR') ||
-    combined.includes('STOKROTKA') ||
-    combined.includes('NETTO')
+    hasKeyword(combined,'BIEDRONKA') ||
+    hasKeyword(combined,'LIDL') ||
+    hasKeyword(combined,'AUCHAN') ||
+    hasKeyword(combined,'KAUFLAND') ||
+    hasKeyword(combined,'DINO') ||
+    hasKeyword(combined,'ŻABKA') ||
+    hasKeyword(combined,'ZABKA') ||
+    hasKeyword(combined,'CARREFOUR') ||
+    hasKeyword(combined,'STOKROTKA') ||
+    hasKeyword(combined,'NETTO')
   ) {
     return {
       category: 'Supermarkety',
@@ -366,13 +462,13 @@ export function categorizeTransaction(
 
   // E-commerce (Allegro, Amazon, Vinted, OLX, Temu)
   if (
-    combined.includes('ALLEGRO') ||
-    combined.includes('AMAZON') ||
-    combined.includes('VINTED') ||
-    combined.includes('OLX') ||
-    combined.includes('TEMU') ||
-    combined.includes('ALIEXPRESS') ||
-    combined.includes('ZALANDO')
+    hasKeyword(combined,'ALLEGRO') ||
+    hasKeyword(combined,'AMAZON') ||
+    hasKeyword(combined,'VINTED') ||
+    hasKeyword(combined,'OLX') ||
+    hasKeyword(combined,'TEMU') ||
+    hasKeyword(combined,'ALIEXPRESS') ||
+    hasKeyword(combined,'ZALANDO')
   ) {
     return {
       category: 'E-commerce i Zakupy',
@@ -386,18 +482,18 @@ export function categorizeTransaction(
 
   // Jedzenie i Dostawa (Restauracje, Pyszne, Glovo, McDonald's, KFC, Pizza, Kebab)
   if (
-    combined.includes('PYSZNE') ||
-    combined.includes('GLOVO') ||
-    combined.includes('UBER EATS') ||
-    combined.includes('WOLT') ||
-    combined.includes('MCDONALD') ||
-    combined.includes('KFC') ||
-    combined.includes('PIZZA') ||
-    combined.includes('KEBAB') ||
-    combined.includes('BURGER') ||
-    combined.includes('RESTAURACJ') ||
-    combined.includes('KAWIARNIA') ||
-    combined.includes('SUSHI')
+    hasKeyword(combined,'PYSZNE') ||
+    hasKeyword(combined,'GLOVO') ||
+    hasKeyword(combined,'UBER EATS') ||
+    hasKeyword(combined,'WOLT') ||
+    hasKeyword(combined,'MCDONALD') ||
+    hasKeyword(combined,'KFC') ||
+    hasKeyword(combined,'PIZZA') ||
+    hasKeyword(combined,'KEBAB') ||
+    hasKeyword(combined,'BURGER') ||
+    hasKeyword(combined,'RESTAURACJ') ||
+    hasKeyword(combined,'KAWIARNIA') ||
+    hasKeyword(combined,'SUSHI')
   ) {
     return {
       category: 'Jedzenie i Dostawa',
@@ -411,16 +507,16 @@ export function categorizeTransaction(
 
   // Dom i Remont (Castorama, Leroy Merlin, Obi, Ikea, Action, Pepco)
   if (
-    combined.includes('CASTORAMA') ||
-    combined.includes('LEROY MERLIN') ||
-    combined.includes('OBI') ||
-    combined.includes('IKEA') ||
-    combined.includes('ACTION') ||
-    combined.includes('PEPCO') ||
-    combined.includes('BRICO') ||
-    combined.includes('MRÓWKA') ||
-    combined.includes('MROWKA') ||
-    combined.includes('JYSK')
+    hasKeyword(combined,'CASTORAMA') ||
+    hasKeyword(combined,'LEROY MERLIN') ||
+    hasKeyword(combined,'OBI') ||
+    hasKeyword(combined,'IKEA') ||
+    hasKeyword(combined,'ACTION') ||
+    hasKeyword(combined,'PEPCO') ||
+    hasKeyword(combined,'BRICO') ||
+    hasKeyword(combined,'MRÓWKA') ||
+    hasKeyword(combined,'MROWKA') ||
+    hasKeyword(combined,'JYSK')
   ) {
     return {
       category: 'Dom i Remont',
@@ -434,14 +530,14 @@ export function categorizeTransaction(
 
   // Auto i Paliwo (Orlen, BP, Shell, Circle K, Moya)
   if (
-    combined.includes('ORLEN') ||
-    combined.includes('BP ') ||
-    combined.includes('SHELL') ||
-    combined.includes('CIRCLE K') ||
-    combined.includes('MOYA') ||
-    combined.includes('STACJA PALIW') ||
-    combined.includes('AUTOPAY') ||
-    combined.includes('PARKING')
+    hasKeyword(combined,'ORLEN') ||
+    hasKeyword(combined,'BP') ||
+    hasKeyword(combined,'SHELL') ||
+    hasKeyword(combined,'CIRCLE K') ||
+    hasKeyword(combined,'MOYA') ||
+    hasKeyword(combined,'STACJA PALIW') ||
+    hasKeyword(combined,'AUTOPAY') ||
+    hasKeyword(combined,'PARKING')
   ) {
     return {
       category: 'Auto i Paliwo',
@@ -455,12 +551,12 @@ export function categorizeTransaction(
 
   // Drogerie i Apteki (Rossmann, Hebe, DOZ, Apteka)
   if (
-    combined.includes('ROSSMANN') ||
-    combined.includes('HEBE') ||
-    combined.includes('DOZ') ||
-    combined.includes('APTEKA') ||
-    combined.includes('SUPER-PHARM') ||
-    combined.includes('SEPHORA')
+    hasKeyword(combined,'ROSSMANN') ||
+    hasKeyword(combined,'HEBE') ||
+    hasKeyword(combined,'DOZ') ||
+    hasKeyword(combined,'APTEKA') ||
+    hasKeyword(combined,'SUPER-PHARM') ||
+    hasKeyword(combined,'SEPHORA')
   ) {
     return {
       category: 'Drogerie i Apteki',
@@ -474,12 +570,12 @@ export function categorizeTransaction(
 
   // Wypłaty BLIK / Gotówka
   if (
-    combined.includes('WYPŁATA BLIK') ||
-    combined.includes('WYPLATA BLIK') ||
-    combined.includes('BLIK BANKOMAT') ||
-    combined.includes('BANKOMAT') ||
-    combined.includes('EURONET') ||
-    combined.includes('PLANET CASH')
+    hasKeyword(combined,'WYPŁATA BLIK') ||
+    hasKeyword(combined,'WYPLATA BLIK') ||
+    hasKeyword(combined,'BLIK BANKOMAT') ||
+    hasKeyword(combined,'BANKOMAT') ||
+    hasKeyword(combined,'EURONET') ||
+    hasKeyword(combined,'PLANET CASH')
   ) {
     return {
       category: 'Wypłata gotówki z bankomatu',

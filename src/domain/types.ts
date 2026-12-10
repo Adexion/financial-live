@@ -169,6 +169,7 @@ export interface DatabaseState {
   categories: CategoryContract[];
   b2bProfile: B2BProfile;
   incomeProfiles: IncomeProfile[];
+  userRules?: UserCategoryRule[];
   cloudSync: {
     enabled: boolean;
     lastSyncDate: string | null;
@@ -196,14 +197,49 @@ export function formatGrosze(grosze: number, showSign: boolean = false): string 
   return `${isNegative ? '-' : ''}${formattedZloty},${centsStr} zł`;
 }
 
-export function parsePlnToGrosze(plnInput: string | number): number {
+/**
+ * Strict amount parser: returns NaN when the input is not a number.
+ * Handles "1 234,56", "1.234,56", "1,234.56", "-12,30 PLN", "+1200", "−5,00" (unicode minus).
+ */
+export function parseAmountToGroszeStrict(plnInput: string | number): number {
   if (typeof plnInput === 'number') {
-    return Math.round(plnInput * 100);
+    return Number.isFinite(plnInput) ? Math.round(plnInput * 100) : NaN;
   }
-  if (!plnInput) return 0;
-  // Clean string: replace comma with dot, remove spaces and currency symbols
-  const cleaned = plnInput.replace(/\s+/g, '').replace('zł', '').replace('PLN', '').replace(',', '.');
-  const parsed = parseFloat(cleaned);
-  if (isNaN(parsed)) return 0;
-  return Math.round(parsed * 100);
+  if (!plnInput) return NaN;
+
+  let cleaned = plnInput
+    .replace(/[\s  ']/g, '')
+    .replace(/[−–]/g, '-')
+    .replace(/zł|PLN|EUR|USD|€|\$/gi, '');
+
+  const lastComma = cleaned.lastIndexOf(',');
+  const lastDot = cleaned.lastIndexOf('.');
+  if (lastComma !== -1 && lastDot !== -1) {
+    // The later separator is the decimal one, the other one groups thousands
+    cleaned = lastComma > lastDot
+      ? cleaned.replace(/\./g, '').replace(',', '.')
+      : cleaned.replace(/,/g, '');
+  } else if (lastComma !== -1) {
+    cleaned = (cleaned.match(/,/g) || []).length > 1 ? cleaned.replace(/,/g, '') : cleaned.replace(',', '.');
+  } else if ((cleaned.match(/\./g) || []).length > 1) {
+    cleaned = cleaned.replace(/\./g, '');
+  }
+
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(cleaned)) return NaN;
+  return Math.round(parseFloat(cleaned) * 100);
+}
+
+/** Lenient variant for form inputs: invalid input becomes 0. */
+export function parsePlnToGrosze(plnInput: string | number): number {
+  const parsed = parseAmountToGroszeStrict(plnInput);
+  return isNaN(parsed) ? 0 : parsed;
+}
+
+/** A categorization rule learned from the user's manual corrections (or accepted AI suggestions). */
+export interface UserCategoryRule {
+  /** Normalized merchant key (see normalizeMerchantKey) */
+  pattern: string;
+  category: string;
+  source: 'manual' | 'ai';
+  createdAt: string;
 }

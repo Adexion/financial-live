@@ -39,6 +39,24 @@ function createTx(
   };
 }
 
+/** Clean database for real use: default categories, no demo transactions. */
+export function createEmptyDatabase(): DatabaseState {
+  return {
+    version: 1,
+    transactions: [],
+    categories: DEFAULT_CATEGORIES,
+    b2bProfile: DEFAULT_B2B_PROFILE,
+    incomeProfiles: [],
+    userRules: [],
+    cloudSync: {
+      enabled: false,
+      lastSyncDate: null,
+      accountEmail: null,
+      autoBackup: false,
+    },
+  };
+}
+
 export function generateSeedDatabase(): DatabaseState {
   // Current month reference
   const now = new Date();

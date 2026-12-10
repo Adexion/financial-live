@@ -3,14 +3,28 @@
  * Android Jetpack Compose Material 3 Experience
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import type { 
   DatabaseState, 
   Transaction, 
   CategoryContract, 
   B2BProfile 
 } from './domain/types.ts';
-import { generateSeedDatabase } from './domain/seedData.ts';
+import { generateSeedDatabase, createEmptyDatabase } from './domain/seedData.ts';
+import {
+  AI_CANDIDATE_CATEGORY,
+  applyUserRules,
+  normalizeMerchantKey,
+  upsertUserRule,
+  withCategory,
+} from './domain/categorizer.ts';
+import {
+  fetchServerConfig,
+  loadServerDb,
+  saveServerDb,
+  ServerConflictError,
+  type ServerConfig,
+} from './services/serverApi.ts';
 import { AndroidFrame } from './components/AndroidFrame.tsx';
 import { TopAppBar } from './components/TopAppBar.tsx';
 import { BottomNavBar, ActiveTab } from './components/BottomNavBar.tsx';
@@ -32,6 +46,16 @@ import {
 const LOCAL_STORAGE_KEY = 'finguard_database_v1';
 const THEME_STORAGE_KEY = 'finguard_theme';
 const FRAME_STORAGE_KEY = 'finguard_frame_mode';
+/** Set while this browser holds changes the server has not confirmed yet */
+const DIRTY_STORAGE_KEY = 'finguard_unsynced_changes';
+/** Set once this browser has loaded from / saved to the server at least once */
+const SERVER_SEEN_STORAGE_KEY = 'finguard_server_seen';
+
+/** Everything except per-device state, i.e. what the server stores */
+const sharedJson = (db: DatabaseState) => {
+  const { cloudSync: _perDevice, ...shared } = db;
+  return JSON.stringify(shared);
+};
 
 export default function App() {
   // Theme state
@@ -52,30 +76,23 @@ export default function App() {
       const stored = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
+        // Note: the old code copied DEMO receipts onto real transactions by recipient name - removed.
         if (parsed.transactions && parsed.categories) {
-          // If existing cached database doesn't have receipt data on sample stores, merge seed receipts
-          const hasAnyReceipt = parsed.transactions.some((t: any) => t.receipt);
-          if (!hasAnyReceipt) {
-            const seed = generateSeedDatabase();
-            const seedReceiptMap = new Map<string, any>();
-            seed.transactions.forEach((st) => {
-              if (st.receipt) seedReceiptMap.set(st.recipient, st.receipt);
-            });
-            parsed.transactions = parsed.transactions.map((t: any) => {
-              if (!t.receipt && seedReceiptMap.has(t.recipient)) {
-                return { ...t, receipt: seedReceiptMap.get(t.recipient) };
-              }
-              return t;
-            });
-          }
           return parsed;
         }
       }
     } catch (e) {
-      console.error('Failed to load local database, falling back to seed data', e);
+      console.error('Failed to load local database, starting empty', e);
     }
-    return generateSeedDatabase();
+    // Real use starts empty; demo data is still available via "reset to demo" in settings
+    return createEmptyDatabase();
   });
+
+  // Server-side storage (Home Assistant add-on / docker). Until the server copy is loaded we must
+  // not save, otherwise a stale browser cache would overwrite data entered on another device.
+  const [serverStatus, setServerStatus] = useState<'checking' | 'none' | 'ready' | 'error' | 'conflict'>('checking');
+  const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Navigation state
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
@@ -115,14 +132,140 @@ export default function App() {
     }
   }, [isDarkMode]);
 
-  // Persist DB state to LocalStorage
+  const dbStateRef = useRef(dbState);
+  dbStateRef.current = dbState;
+  /** Server revision this device last loaded/saved (optimistic concurrency, see server.ts PUT) */
+  const revisionRef = useRef<string | null>(null);
+  /** Shared part of the DB as last synced, to skip no-op saves */
+  const lastSyncedRef = useRef<string | null>(null);
+
+  const markDirty = (dirty: boolean) => {
+    try {
+      if (dirty) localStorage.setItem(DIRTY_STORAGE_KEY, '1');
+      else localStorage.removeItem(DIRTY_STORAGE_KEY);
+    } catch {
+      // storage unavailable: only the in-memory state is at risk, nothing else to do
+    }
+  };
+
+  const pushToServer = async (db: DatabaseState, baseRevision: string | null) => {
+    const sent = sharedJson(db);
+    const revision = await saveServerDb(db, baseRevision);
+    revisionRef.current = revision;
+    lastSyncedRef.current = sent;
+    // An edit made while the PUT was in flight is still unsent: keep the flag for it
+    if (sharedJson(dbStateRef.current) === sent) markDirty(false);
+  };
+
+  // Saves never overlap: a second PUT with the old revision would 409 against our own write
+  const savingRef = useRef(false);
+  const saveAgainRef = useRef(false);
+  const runSave = async () => {
+    if (savingRef.current) {
+      saveAgainRef.current = true;
+      return;
+    }
+    savingRef.current = true;
+    try {
+      do {
+        saveAgainRef.current = false;
+        if (sharedJson(dbStateRef.current) !== lastSyncedRef.current) {
+          await pushToServer(dbStateRef.current, revisionRef.current);
+        }
+      } while (saveAgainRef.current);
+    } catch (e) {
+      console.error('Failed to save database to server', e);
+      setServerStatus(e instanceof ServerConflictError ? 'conflict' : 'error');
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  // Load from server once on startup (UI stays blocked meanwhile, so nothing typed now can be lost)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const config = await fetchServerConfig();
+      if (cancelled) return;
+      if (!config) {
+        setServerStatus('none');
+        return;
+      }
+      setServerConfig(config);
+      try {
+        const remote = await loadServerDb();
+        if (cancelled) return;
+        const local = dbStateRef.current;
+        // Data this browser had before it ever talked to this server also counts as unsent
+        const firstContact = localStorage.getItem(SERVER_SEEN_STORAGE_KEY) !== '1';
+        const hasUnsentLocalChanges =
+          localStorage.getItem(DIRTY_STORAGE_KEY) === '1' || (firstContact && local.transactions.length > 0);
+        if (!remote) {
+          // First run against this server: upload what this browser has (409 if another device was faster)
+          await pushToServer(local, null);
+        } else if (
+          hasUnsentLocalChanges &&
+          sharedJson(local) !== sharedJson(remote.db) &&
+          window.confirm(
+            'Ta przeglądarka ma zmiany, które nie trafiły na serwer.\n\n' +
+              'OK = wyślij je na serwer (zastąpią dane serwera)\nAnuluj = wczytaj dane z serwera (zmiany z tej przeglądarki przepadną)'
+          )
+        ) {
+          await pushToServer(local, '*');
+        } else {
+          revisionRef.current = remote.revision;
+          lastSyncedRef.current = sharedJson(remote.db);
+          markDirty(false);
+          // cloudSync is per device: keep this browser's own Google account state
+          setDbState({ ...remote.db, cloudSync: local.cloudSync });
+        }
+        localStorage.setItem(SERVER_SEEN_STORAGE_KEY, '1');
+        if (!cancelled) setServerStatus('ready');
+      } catch (e) {
+        console.error('Server database unavailable', e);
+        if (!cancelled) setServerStatus('error');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist DB state: localStorage always (offline cache), server debounced once loaded
   useEffect(() => {
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(dbState));
     } catch (e) {
       console.error('Failed to save database state to localStorage', e);
     }
-  }, [dbState]);
+    if (serverStatus === 'checking' || serverStatus === 'none') return;
+    if (sharedJson(dbState) === lastSyncedRef.current) return;
+    markDirty(true);
+    if (serverStatus !== 'ready') return;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(runSave, 800);
+  }, [dbState, serverStatus]);
+
+  const handleKeepServerVersion = () => {
+    markDirty(false);
+    window.location.reload();
+  };
+
+  /** Retry after an error. Without a known revision the startup load never finished: redo it
+   *  (local changes are flagged dirty, so the load will ask before anything is replaced). */
+  const handleRetryServer = () => {
+    if (revisionRef.current === null) {
+      window.location.reload();
+      return;
+    }
+    setServerStatus('ready');
+  };
+
+  const handleOverwriteServer = () => {
+    pushToServer(dbStateRef.current, '*')
+      .then(() => setServerStatus('ready'))
+      .catch(() => setServerStatus('error'));
+  };
 
   // Setup Google Drive Auth Listener & check for remote backups on load
   useEffect(() => {
@@ -173,15 +316,53 @@ export default function App() {
   const handleImportTransactions = (newTxs: Transaction[]) => {
     setDbState((prev) => ({
       ...prev,
-      transactions: [...newTxs, ...prev.transactions],
+      // Learned rules (manual corrections, accepted AI suggestions) win over built-in keywords
+      transactions: [...applyUserRules(newTxs, prev.userRules), ...prev.transactions],
     }));
   };
 
-  const handleUpdateTransaction = (updated: Transaction) => {
-    setDbState((prev) => ({
-      ...prev,
-      transactions: prev.transactions.map((t) => (t.id === updated.id ? updated : t)),
-    }));
+  /**
+   * Manual category change = a lesson: remember merchant -> category and move the other
+   * transactions of that merchant that still sit in the old category (manual choices elsewhere stay).
+   */
+  const handleUpdateTransaction = (edited: Transaction) => {
+    setDbState((prev) => {
+      const before = prev.transactions.find((t) => t.id === edited.id);
+      const categoryChanged = before && before.category !== edited.category;
+      if (!categoryChanged) {
+        return { ...prev, transactions: prev.transactions.map((t) => (t.id === edited.id ? edited : t)) };
+      }
+      const updated = withCategory(edited, edited.category);
+      const key = normalizeMerchantKey(updated.recipient, updated.title);
+      return {
+        ...prev,
+        userRules: upsertUserRule(prev.userRules, key, updated.category, 'manual'),
+        transactions: prev.transactions.map((t) => {
+          if (t.id === updated.id) return updated;
+          if (key && t.category === before.category && normalizeMerchantKey(t.recipient, t.title) === key) {
+            return withCategory(t, updated.category);
+          }
+          return t;
+        }),
+      };
+    });
+  };
+
+  /** Accepted AI suggestions: applied and remembered as rules, so the LLM is asked once per merchant. */
+  const handleApplyAiCategories = (assignments: Record<string, string>) => {
+    setDbState((prev) => {
+      let rules = prev.userRules ?? [];
+      const manualPatterns = new Set(rules.filter((r) => r.source === 'manual').map((r) => r.pattern));
+      const transactions = prev.transactions.map((t) => {
+        const category = assignments[t.id];
+        // Only touch what is still uncategorized: a manual change made while the model was thinking wins
+        if (!category || category === t.category || t.category !== AI_CANDIDATE_CATEGORY) return t;
+        const key = normalizeMerchantKey(t.recipient, t.title);
+        if (!manualPatterns.has(key)) rules = upsertUserRule(rules, key, category, 'ai');
+        return withCategory(t, category);
+      });
+      return { ...prev, transactions, userRules: rules };
+    });
   };
 
   const handleDeleteTransaction = (id: string) => {
@@ -212,9 +393,9 @@ export default function App() {
     }));
   };
 
+  // Confirmation lives in RulesAndB2BTab; on the server the previous state stays in backups/
   const handleResetSeedData = () => {
-    const freshSeed = generateSeedDatabase();
-    setDbState(freshSeed);
+    setDbState(generateSeedDatabase());
   };
 
   // Google Drive Manual Sync Trigger
@@ -294,8 +475,39 @@ export default function App() {
         onTriggerSync={handleTriggerSync}
         onOpenExportReport={() => setIsExportModalOpen(true)}
         isFrameEnabled={isFrameEnabled}
-        onToggleFrame={() => setIsFrameEnabled(!isFrameEnabled)}
+        onToggleFrame={() => {
+          const next = !isFrameEnabled;
+          setIsFrameEnabled(next);
+          localStorage.setItem(FRAME_STORAGE_KEY, String(next));
+        }}
       />
+
+      {serverStatus === 'error' && (
+        <div className="px-3 py-2 text-xs bg-red-600 text-white flex items-center justify-center gap-3">
+          <span>Brak połączenia z serwerem - zmiany są na razie tylko w tej przeglądarce (nie przepadną).</span>
+          <button onClick={handleRetryServer} className="underline font-semibold cursor-pointer">
+            Spróbuj zapisać ponownie
+          </button>
+        </div>
+      )}
+
+      {serverStatus === 'conflict' && (
+        <div className="px-3 py-2 text-xs bg-amber-500 text-black flex flex-wrap items-center justify-center gap-3">
+          <span>Dane zmieniły się na innym urządzeniu. Którą wersję zostawić?</span>
+          <button onClick={handleKeepServerVersion} className="underline font-semibold cursor-pointer">
+            Wczytaj z serwera
+          </button>
+          <button onClick={handleOverwriteServer} className="underline font-semibold cursor-pointer">
+            Zostaw wersję z tego urządzenia
+          </button>
+        </div>
+      )}
+
+      {serverStatus === 'checking' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 text-white text-sm">
+          Wczytywanie danych…
+        </div>
+      )}
 
       {/* Main Tab Screen Content */}
       <main className="flex-1 flex flex-col overflow-hidden relative">
@@ -323,6 +535,8 @@ export default function App() {
             onDeleteTransaction={handleDeleteTransaction}
             onAddTransaction={handleAddTransaction}
             initialCategoryFilter={categoryFilterFromDashboard}
+            aiModel={serverConfig?.llmEnabled ? serverConfig.llmModel : null}
+            onApplyAiCategories={handleApplyAiCategories}
           />
         )}
 

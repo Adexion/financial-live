@@ -5,6 +5,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Relative asset paths: required by Home Assistant ingress (/api/hassio_ingress/<token>/)
+    base: './',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
@@ -12,6 +14,8 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // `npm run dev:server` in a second terminal gives the dev UI the real API
+      proxy: { '/api': 'http://localhost:8099' },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

@@ -1,5 +1,5 @@
 import type { Transaction } from './types.ts';
-import { parsePlnToGrosze } from './types.ts';
+import { parseAmountToGroszeStrict } from './types.ts';
 import { categorizeTransaction } from './categorizer.ts';
 import { sha256 } from './sha256.ts';
 
@@ -83,9 +83,10 @@ export function decodeCsvBytes(bytes: Uint8Array, preferredEncoding?: string): {
 export function normalizeDate(rawDate: string): string {
   const cleaned = rawDate.trim().replace(/"/g, '');
   
-  // Format YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return cleaned;
+  // Format YYYY-MM-DD, optionally followed by time ("2026-10-14 12:30:00")
+  const iso = cleaned.match(/^(\d{4}-\d{2}-\d{2})(?:[ T].*)?$/);
+  if (iso) {
+    return iso[1];
   }
   
   // Format DD.MM.YYYY or DD-MM-YYYY or DD/MM/YYYY
@@ -106,9 +107,11 @@ export function normalizeDate(rawDate: string): string {
     return `${year}-${month}-${day}`;
   }
 
-  // Fallback to today if unparseable
-  return new Date().toISOString().slice(0, 10);
+  // Unparseable: caller must skip the row (previously silently became "today")
+  return '';
 }
+
+const SAVINGS_FILE_RE = /oszczędn|oszczedn|lokat|moje cele|skarbonk|depozyt|\boko\b/i;
 
 /**
  * Parses raw CSV string, auto-identifies columns, calculates SHA-256 deduplication key,
@@ -116,7 +119,8 @@ export function normalizeDate(rawDate: string): string {
  */
 export function parseBankCsv(
   csvContent: string,
-  existingTransactionIds: Set<string> = new Set()
+  existingTransactionIds: Set<string> = new Set(),
+  detectedEncoding: string = 'utf-8'
 ): CsvParseResult {
   const lines = csvContent.split(/\r?\n/).filter(line => line.trim().length > 0);
   if (lines.length === 0) {
@@ -146,17 +150,33 @@ export function parseBankCsv(
   let titleCol = -1;
   let amountCol = -1;
   let balanceCol = -1;
+  let debitCol = -1;
+  let creditCol = -1;
 
-  for (let i = 0; i < Math.min(15, lines.length); i++) {
-    const columns = splitCsvLine(lines[i], separator).map(c => c.toLowerCase().replace(/['"]/g, '').trim());
-    
-    const dIdx = columns.findIndex(c => c.includes('data'));
-    const aIdx = columns.findIndex(c => c.includes('kwota') || c.includes('amount') || c.includes('wartość') || c.includes('wartosc'));
-    
-    if (dIdx !== -1 && aIdx !== -1) {
+  // mBank and others put a long account preamble before the header, so scan further down
+  for (let i = 0; i < Math.min(60, lines.length); i++) {
+    const columns = splitCsvLine(lines[i], separator).map(c => c.toLowerCase().replace(/['"#]/g, '').trim());
+
+    const dIdx = columns.findIndex(c => c.startsWith('data') || c === 'date' || c.includes('booking date'));
+    const aIdx = columns.findIndex(c =>
+      (c.includes('kwota') || c.includes('amount') || c.includes('wartość') || c.includes('wartosc')) &&
+      !c.includes('blokad') && !c.includes('waluta')
+    );
+    const debIdx = columns.findIndex(c => c.includes('obciążen') || c.includes('obciazen') || c.includes('wypływ') || c.includes('debit'));
+    const credIdx = columns.findIndex(c => c.includes('uznani') || c.includes('wpływ') || c.includes('wplyw') || c.includes('credit'));
+    // Split mode also covers "Kwota obciążenia;Kwota uznania" where the generic amount match hits one of them
+    const hasSplitAmount =
+      debIdx !== -1 && credIdx !== -1 && debIdx !== credIdx &&
+      (aIdx === -1 || aIdx === debIdx || aIdx === credIdx);
+
+    if (dIdx !== -1 && (aIdx !== -1 || hasSplitAmount)) {
+      if (hasSplitAmount) {
+        debitCol = debIdx;
+        creditCol = credIdx;
+      }
       headerIndex = i;
       dateCol = dIdx;
-      amountCol = aIdx;
+      amountCol = hasSplitAmount ? -1 : aIdx;
       
       recipientCol = columns.findIndex(c => 
         c.includes('odbiorca') || c.includes('nadawca') || c.includes('kontrahent') || c.includes('partner') || c.includes('payee')
@@ -188,34 +208,60 @@ export function parseBankCsv(
   let duplicatesSkipped = 0;
   let totalParsed = 0;
 
+  // Savings statement detection looks only at the preamble/header, not at transaction rows
+  const preamble = lines.slice(0, headerIndex + 1).join('\n');
+  const isSavingsFile = SAVINGS_FILE_RE.test(preamble);
+
+  // Identical rows without a balance column are real, separate payments (two coffees on the same day).
+  // Number repeated payloads so they get distinct, stable IDs: re-importing the same file yields
+  // the same IDs, so dedup across imports still works.
+  const payloadOccurrences = new Map<string, number>();
+
   for (let i = headerIndex + 1; i < lines.length; i++) {
     const rawLine = lines[i];
     if (!rawLine.trim()) continue;
 
     const cells = splitCsvLine(rawLine, separator).map(c => c.replace(/^["']|["']$/g, '').trim());
-    if (cells.length <= Math.max(dateCol, amountCol)) continue;
-
     const rawDate = cells[dateCol];
-    const rawAmount = cells[amountCol];
-    if (!rawDate || !rawAmount) continue;
+    if (!rawDate) continue;
+
+    let amountInGrosze: number;
+    if (amountCol !== -1) {
+      amountInGrosze = parseAmountToGroszeStrict(cells[amountCol] ?? '');
+    } else {
+      const debit = parseAmountToGroszeStrict(cells[debitCol] ?? '');
+      const credit = parseAmountToGroszeStrict(cells[creditCol] ?? '');
+      amountInGrosze =
+        !isNaN(credit) && credit !== 0 ? Math.abs(credit) :
+        !isNaN(debit) && debit !== 0 ? -Math.abs(debit) :
+        NaN; // both empty / zero: nothing happened on this row
+    }
 
     const normalizedDate = normalizeDate(rawDate);
-    const amountInGrosze = parsePlnToGrosze(rawAmount);
-    
-    // Ignore rows where amount is invalid
-    if (isNaN(amountInGrosze)) continue;
+    // Skip footers, summaries and broken rows instead of importing them as "today" / 0 zł
+    if (!normalizedDate || isNaN(amountInGrosze)) continue;
 
     const recipient = recipientCol !== -1 && cells[recipientCol] ? cells[recipientCol] : 'Brak danych odbiorcy';
     const title = titleCol !== -1 && cells[titleCol] ? cells[titleCol] : '';
-    const balanceAfterInGrosze = balanceCol !== -1 && cells[balanceCol] ? parsePlnToGrosze(cells[balanceCol]) : null;
+    const parsedBalance = balanceCol !== -1 && cells[balanceCol] ? parseAmountToGroszeStrict(cells[balanceCol]) : NaN;
+    const balanceAfterInGrosze = isNaN(parsedBalance) ? null : parsedBalance;
 
-    // Deduplication Key: SHA-256(Data + Kwota_w_groszach + Odbiorca + Saldo)
-    const hashPayload = `${normalizedDate}|${amountInGrosze}|${recipient.trim().toLowerCase()}|${balanceAfterInGrosze ?? 'none'}`;
-    const uniqueId = sha256(hashPayload);
+    // Deduplication Key: SHA-256(Data + Kwota_w_groszach + Odbiorca + Tytuł + Saldo [+ #n])
+    const basePayload = `${normalizedDate}|${amountInGrosze}|${recipient.trim().toLowerCase()}|${title.trim().toLowerCase()}|${balanceAfterInGrosze ?? 'none'}`;
+    // With a balance column, an identical row really is the same operation (two payments would
+    // leave different balances), so only number repeats when the bank exports no balance.
+    const occurrence = balanceAfterInGrosze === null ? (payloadOccurrences.get(basePayload) ?? 0) + 1 : 1;
+    payloadOccurrences.set(basePayload, occurrence);
+    const uniqueId = sha256(occurrence === 1 ? basePayload : `${basePayload}#${occurrence}`);
 
     totalParsed++;
 
-    if (existingTransactionIds.has(uniqueId)) {
+    // IDs from before the title was part of the key (backups made with the previous version)
+    const legacyId = occurrence === 1
+      ? sha256(`${normalizedDate}|${amountInGrosze}|${recipient.trim().toLowerCase()}|${balanceAfterInGrosze ?? 'none'}`)
+      : null;
+
+    if (existingTransactionIds.has(uniqueId) || (legacyId && existingTransactionIds.has(legacyId))) {
       duplicatesSkipped++;
       continue;
     }
@@ -223,7 +269,6 @@ export function parseBankCsv(
     // Categorization
     const catResult = categorizeTransaction(recipient, title, amountInGrosze);
 
-    const isSavingsFile = /oszczęd|oszczed|lokata|rachunek oszczęd|oko|moje cele|skarbonka|depozyt/i.test(csvContent.slice(0, 2000));
     const effectiveCategory = (isSavingsFile && catResult.category === 'Inne Wydatki') 
       ? 'Konto Oszczędnościowe & Lokaty' 
       : catResult.category;
@@ -246,10 +291,10 @@ export function parseBankCsv(
       isSavingsInterest: catResult.isSavingsInterest ?? false,
       accountType: isSavings ? 'SAVINGS' : 'CHECKING',
       b2bVatRatePercent: 23,
-      isRefund: amountInGrosze > 0 && !catResult.isInternalTransfer && !isSavings,
+      // Salary / B2B income is income, not a refund; refunds are positive amounts in expense categories
+      isRefund: amountInGrosze > 0 && !catResult.isInternalTransfer && !isSavings && effectiveCategory !== 'Przychody / B2B',
     });
 
-    // Mark as seen so duplicates inside same CSV don't double import
     existingTransactionIds.add(uniqueId);
   }
 
@@ -259,6 +304,6 @@ export function parseBankCsv(
     newImported: transactions.length,
     totalParsedRows: totalParsed,
     detectedSeparator: separator,
-    detectedEncoding: 'utf-8',
+    detectedEncoding,
   };
 }

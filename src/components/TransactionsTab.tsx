@@ -22,6 +22,8 @@ import type { Transaction, CategoryContract } from '../domain/types.ts';
 import { formatGrosze, parsePlnToGrosze } from '../domain/types.ts';
 import { parseBankCsv, decodeCsvBytes } from '../domain/csvParser.ts';
 import { sha256 } from '../domain/sha256.ts';
+import { aiCategorize } from '../services/serverApi.ts';
+import { AI_CANDIDATE_CATEGORY } from '../domain/categorizer.ts';
 import { ReceiptAuditModal } from './ReceiptAuditModal.tsx';
 
 interface TransactionsTabProps {
@@ -32,7 +34,12 @@ interface TransactionsTabProps {
   onDeleteTransaction: (txId: string) => void;
   onAddTransaction: (newTx: Transaction) => void;
   initialCategoryFilter?: string | null;
+  /** Model name when the server has an LLM configured, otherwise null (button hidden) */
+  aiModel?: string | null;
+  onApplyAiCategories?: (assignments: Record<string, string>) => void;
 }
+
+const AI_BATCH_SIZE = 40;
 
 export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   transactions,
@@ -42,7 +49,39 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   onDeleteTransaction,
   onAddTransaction,
   initialCategoryFilter = null,
+  aiModel = null,
+  onApplyAiCategories,
 }) => {
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const aiCandidates = transactions.filter((t) => t.category === AI_CANDIDATE_CATEGORY && !t.isInternalTransfer);
+
+  const handleAiCategorize = async () => {
+    if (!onApplyAiCategories || aiCandidates.length === 0) return;
+    setAiBusy(true);
+    setAiMessage(null);
+    let assigned = 0;
+    try {
+      const names = categories.map((c) => c.name);
+      // Each batch is applied as soon as it arrives, so a later failure keeps earlier results
+      const { errors } = await aiCategorize(aiCandidates, names, AI_BATCH_SIZE, (batch, done) => {
+        const changed = Object.entries(batch).filter(([, cat]) => cat !== AI_CANDIDATE_CATEGORY);
+        assigned += changed.length;
+        onApplyAiCategories(Object.fromEntries(changed));
+        setAiMessage(`AI: ${done}/${aiCandidates.length} sprawdzonych, przypisano ${assigned}…`);
+      });
+      setAiMessage(
+        `AI przypisało ${assigned} z ${aiCandidates.length} transakcji` +
+          (errors.length ? ` (błędy: ${errors.length}, szczegóły w logu add-onu)` : '')
+      );
+    } catch (err) {
+      setAiMessage(
+        `AI przerwane (przypisano ${assigned}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setAiBusy(false);
+    }
+  };
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>(initialCategoryFilter || 'ALL');
   const [filterType, setFilterType] = useState<string>('ALL');
@@ -106,6 +145,8 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   // Handle CSV file selection
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset so picking the same file again (e.g. after deleting rows) still triggers onChange
+    e.target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
@@ -117,7 +158,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
       const { text, encoding } = decodeCsvBytes(bytes);
       
       const existingIds = new Set(transactions.map((t) => t.id));
-      const result = parseBankCsv(text, existingIds);
+      const result = parseBankCsv(text, existingIds, encoding);
 
       if (result.transactions.length > 0) {
         onImportTransactions(result.transactions);
@@ -215,6 +256,18 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
             <span className="hidden sm:inline">Import CSV</span>
           </button>
 
+          {aiModel && aiCandidates.length > 0 && (
+            <button
+              onClick={handleAiCategorize}
+              disabled={aiBusy}
+              title={`Kategoryzuj ${aiCandidates.length} transakcji z "${AI_CANDIDATE_CATEGORY}" modelem ${aiModel}`}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 font-semibold text-xs border border-emerald-200 dark:border-emerald-800/60 hover:bg-emerald-100 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
+              <span className="hidden sm:inline">{aiBusy ? 'AI myśli…' : `AI (${aiCandidates.length})`}</span>
+            </button>
+          )}
+
           {/* Add Manual Transaction Button */}
           <button
             onClick={() => setIsAddModalOpen(true)}
@@ -225,6 +278,15 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
             <Plus className="w-4 h-4" />
           </button>
         </div>
+
+        {aiMessage && (
+          <div className="flex items-center justify-between text-xs px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200">
+            <span>{aiMessage}</span>
+            <button onClick={() => setAiMessage(null)} aria-label="Zamknij" className="cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Filter Pills */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar">
