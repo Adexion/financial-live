@@ -545,6 +545,7 @@ export default function App() {
             initialCategoryFilter={categoryFilterFromDashboard}
             aiModel={serverConfig?.llmEnabled ? serverConfig.llmModel : null}
             onApplyAiCategories={handleApplyAiCategories}
+            userRules={dbState.userRules}
           />
         )}
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Search, 
   Upload, 
@@ -18,7 +18,7 @@ import {
   AlertTriangle,
   Sparkles
 } from 'lucide-react';
-import type { Transaction, CategoryContract } from '../domain/types.ts';
+import type { Transaction, CategoryContract, UserCategoryRule } from '../domain/types.ts';
 import { formatGrosze, parsePlnToGrosze } from '../domain/types.ts';
 import { parseBankCsv, decodeCsvBytes } from '../domain/csvParser.ts';
 import { sha256 } from '../domain/sha256.ts';
@@ -38,9 +38,25 @@ interface TransactionsTabProps {
   /** Model name when the server has an LLM configured, otherwise null (button hidden) */
   aiModel?: string | null;
   onApplyAiCategories?: (assignments: Record<string, string>, checkedIds: string[]) => void;
+  userRules?: UserCategoryRule[];
 }
 
 const AI_BATCH_SIZE = 40;
+const AI_MAX_EXAMPLES = 40; // ~500 tokens per request: affordable under a free tokens/minute limit
+const AI_MAX_AI_EXAMPLES = 10; // a few of the model's own past answers; more would reinforce its mistakes
+
+/** The user's own choices first (manual beats AI), so the model copies their preferences. */
+function aiExamples(rules: UserCategoryRule[], categoryNames: string[]): { pattern: string; category: string }[] {
+  const usable = rules.filter(
+    (r) => r.category !== AI_CANDIDATE_CATEGORY && categoryNames.includes(r.category) && r.pattern.length <= 60
+  );
+  return [
+    ...usable.filter((r) => r.source === 'manual'),
+    ...usable.filter((r) => r.source !== 'manual').slice(-AI_MAX_AI_EXAMPLES),
+  ]
+    .slice(0, AI_MAX_EXAMPLES)
+    .map((r) => ({ pattern: r.pattern, category: r.category }));
+}
 
 export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   transactions,
@@ -53,6 +69,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   aiModel = null,
   onApplyAiCategories,
   currentMonth,
+  userRules = [],
 }) => {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
@@ -99,7 +116,8 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
           progress = `AI: ${done}/${representatives.length} sprzedawców sprawdzonych, przypisano ${assigned} transakcji`;
           setAiMessage(`${progress}…`);
         },
-        (seconds) => setAiMessage(`${progress} — limit darmowego planu, czekam ${seconds} s…`)
+        (seconds) => setAiMessage(`${progress} — limit darmowego planu, czekam ${seconds} s…`),
+        aiExamples(userRules, names)
       );
       setAiMessage(
         `AI przypisało ${assigned} z ${candidates.length} transakcji` +
@@ -113,6 +131,16 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
       setAiBusy(false);
     }
   };
+
+  // After a CSV import the AI starts by itself: new merchants get categories without an extra click.
+  // Runs once the imported rows are in props (the next render), never on its own otherwise.
+  const [autoAiAfterImport, setAutoAiAfterImport] = useState(false);
+  useEffect(() => {
+    if (!autoAiAfterImport || aiBusy) return;
+    setAutoAiAfterImport(false);
+    if (aiModel && aiCandidates.length > 0) void handleAiCategorize();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoAiAfterImport, aiBusy, transactions]); // aiBusy: an import during a run starts right after it
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>(initialCategoryFilter || 'ALL');
   const [filterType, setFilterType] = useState<string>('ALL');
@@ -196,6 +224,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 
       if (result.transactions.length > 0) {
         onImportTransactions(result.transactions);
+        if (aiModel) setAutoAiAfterImport(true);
       }
 
       setImportSummary({

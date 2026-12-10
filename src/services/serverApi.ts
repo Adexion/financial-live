@@ -79,7 +79,9 @@ export async function aiCategorize(
   categoryNames: string[],
   batchSize: number,
   onBatch: (assignments: Record<string, string>, checkedIds: string[], done: number) => void,
-  onWait: (seconds: number) => void = () => {}
+  onWait: (seconds: number) => void = () => {},
+  /** the user's learned merchant rules, so the model follows their preferences */
+  examples: { pattern: string; category: string }[] = []
 ): Promise<AiCategorizeResult> {
   const all: AiCategorizeResult = { assignments: {}, errors: [] };
   let waits = 0;
@@ -90,6 +92,7 @@ export async function aiCategorize(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         categories: categoryNames,
+        examples,
         transactions: batch.map((t) => ({
           id: t.id,
           recipient: t.recipient,

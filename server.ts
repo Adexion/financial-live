@@ -130,11 +130,51 @@ class RateLimitError extends Error {
   }
 }
 
-async function categorizeBatch(cfg: LlmConfig, items: LlmTxInput[], categories: string[]): Promise<Record<string, string>> {
+interface LlmExample {
+  pattern: string;
+  category: string;
+}
+
+const LLM_MAX_EXAMPLES = 40;
+
+/** Only short strings with a known category: examples go into the prompt verbatim. */
+function sanitizeExamples(raw: unknown, categories: string[]): LlmExample[] {
+  if (!Array.isArray(raw)) return [];
+  const allowed = new Set(categories);
+  return raw
+    .filter(
+      (e): e is LlmExample =>
+        typeof e?.pattern === 'string' && typeof e?.category === 'string' && e.pattern.length > 0 &&
+        e.pattern.length <= 60 && allowed.has(e.category)
+    )
+    .slice(0, LLM_MAX_EXAMPLES)
+    .map((e) => ({ pattern: e.pattern.replace(/[\r\n"]/g, ' '), category: e.category }));
+}
+
+async function categorizeBatch(
+  cfg: LlmConfig,
+  items: LlmTxInput[],
+  categories: string[],
+  examples: LlmExample[] = []
+): Promise<Record<string, string>> {
   const prompt = [
     'Jesteś asystentem budżetu domowego w Polsce. Przypisz każdej transakcji bankowej jedną kategorię.',
     `Dozwolone kategorie (użyj DOKŁADNIE tych nazw): ${categories.map((c) => `"${c}"`).join(', ')}.`,
-    'Kwota ujemna = wydatek, dodatnia = wpływ. Jeśli nie masz pewności, użyj "Inne Wydatki".',
+    ...(examples.length
+      ? [
+          'Tak ten użytkownik przypisał już sprzedawców (nazwa sprzedawcy -> kategoria). Traktuj to jako wzór ' +
+            'jego preferencji, również dla podobnych sprzedawców:',
+          ...examples.map((e) => `- ${e.pattern} -> ${e.category}`),
+        ]
+      : []),
+    'Kwota ujemna = wydatek, dodatnia = wpływ.',
+    'Wybierz NAJBARDZIEJ PRAWDOPODOBNĄ kategorię, także gdy nie masz 100% pewności - lepsza trafna ' +
+      'kategoria z dużym prawdopodobieństwem niż "Inne Wydatki". Rozpoznawaj firmy po nazwie, skrótach i ' +
+      'adresie (np. SBX = Starbucks, AMIC/ORLEN/BP/SHELL/CIRCLE K/MOYA = stacja paliw, parkingi i strefy ' +
+      'płatnego parkowania = auto, sąd/urząd/opłata skarbowa = opłaty urzędowe, rehabilitacja/przychodnia/' +
+      'fryzjer = usługi i zdrowie, galerie handlowe i sklepy odzieżowe = zakupy).',
+    '"Inne Wydatki" tylko wtedy, gdy z opisu nie da się nic wywnioskować, np. przelew do osoby prywatnej ' +
+      'bez tytułu albo sam numer referencyjny.',
     'Odpowiedz wyłącznie obiektem JSON w formacie {"<id>": "<kategoria>", ...} bez komentarzy.',
     'Transakcje:',
     ...items.map((t) => JSON.stringify({ id: t.id, odbiorca: t.recipient, tytul: t.title, kwota_zl: t.amount })),
@@ -257,6 +297,8 @@ app.post('/api/llm/categorize', async (req, res) => {
     return;
   }
 
+  const examples = sanitizeExamples(req.body?.examples, categories);
+
   let clientGone = false;
   res.on('close', () => {
     clientGone = !res.writableEnded;
@@ -266,7 +308,7 @@ app.post('/api/llm/categorize', async (req, res) => {
   const errors: string[] = [];
   for (let i = 0; i < items.length && !clientGone; i += LLM_BATCH_SIZE) {
     try {
-      Object.assign(assignments, await categorizeBatch(cfg, items.slice(i, i + LLM_BATCH_SIZE), categories));
+      Object.assign(assignments, await categorizeBatch(cfg, items.slice(i, i + LLM_BATCH_SIZE), categories, examples));
     } catch (err) {
       if (err instanceof RateLimitError && Object.keys(assignments).length === 0 && errors.length === 0) {
         // nothing done yet in this request: let the client wait and resend the same batch
@@ -282,9 +324,24 @@ app.post('/api/llm/categorize', async (req, res) => {
   if (!clientGone) res.json({ assignments, errors });
 });
 
-app.use(express.static(STATIC_DIR, { index: 'index.html' }));
+// index.html must never be cached (it names the current bundle: a cached copy keeps the old app
+// after an add-on update, e.g. in the HA companion app); hashed assets/ can be cached forever
+const NO_CACHE = 'no-cache, no-store, must-revalidate';
+app.use(
+  express.static(STATIC_DIR, {
+    index: 'index.html',
+    setHeaders: (res, filePath) => {
+      res.setHeader(
+        'Cache-Control',
+        filePath.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : NO_CACHE
+      );
+    },
+  })
+);
 // SPA fallback only for "page" URLs: missing assets and unknown API paths get a real 404
-app.get(/^(?!\/api(\/|$))(?!.*\.[a-z0-9]+$).*/i, (_req, res) => res.sendFile(path.join(STATIC_DIR, 'index.html')));
+app.get(/^(?!\/api(\/|$))(?!.*\.[a-z0-9]+$).*/i, (_req, res) =>
+  res.set('Cache-Control', NO_CACHE).sendFile(path.join(STATIC_DIR, 'index.html'))
+);
 
 const server = app.listen(PORT, HOST, () => {
   const cfg = readLlmConfig();

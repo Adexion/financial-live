@@ -64,6 +64,9 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
             <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/50">
               B2B + Dom
             </span>
+            <span className="text-[10px] text-slate-400" title="Wersja aplikacji uruchomiona w tej przeglądarce">
+              v{__APP_VERSION__}
+            </span>
           </div>
 
           {/* Month Selector dropdown */}

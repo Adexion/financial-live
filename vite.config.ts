@@ -1,10 +1,15 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import {readFileSync} from 'fs';
 import {defineConfig} from 'vite';
+
+const appVersion = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')).version;
 
 export default defineConfig(() => {
   return {
+    // Shown in the top bar, so after an add-on update you can see which version the browser runs
+    define: { __APP_VERSION__: JSON.stringify(appVersion) },
     // Relative asset paths: required by Home Assistant ingress (/api/hassio_ingress/<token>/)
     base: './',
     plugins: [react(), tailwindcss()],
