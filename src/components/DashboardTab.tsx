@@ -77,7 +77,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const netLifeCostsGrosze = Math.max(0, grossLifeCostsGrosze - totalRefundsGrosze);
 
   // 4. Cadence Guard Analysis & Anomalies
-  const cadenceResult = analyzeCadenceAndAnomalies(transactions, categories);
+  const cadenceResult = analyzeCadenceAndAnomalies(transactions, categories, undefined, currentMonth);
   const { alerts, anomalies, totalProjectedExcessGrosze } = cadenceResult;
 
   // 5. Category Breakdown for Donut Chart

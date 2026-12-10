@@ -29,6 +29,7 @@ import { ReceiptAuditModal } from './ReceiptAuditModal.tsx';
 interface TransactionsTabProps {
   transactions: Transaction[];
   categories: CategoryContract[];
+  currentMonth?: string; // YYYY-MM from the top bar; the list shows only this month unless "Cały okres"
   onImportTransactions: (newTxs: Transaction[]) => void;
   onUpdateTransaction: (updatedTx: Transaction) => void;
   onDeleteTransaction: (txId: string) => void;
@@ -51,16 +52,19 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
   initialCategoryFilter = null,
   aiModel = null,
   onApplyAiCategories,
+  currentMonth,
 }) => {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const [wholePeriod, setWholePeriod] = useState(false);
   // Already checked by the AI (it kept "Inne Wydatki") are not sent again on the next click
-  const aiCandidates = transactions.filter(
-    (t) => t.category === AI_CANDIDATE_CATEGORY && !t.isInternalTransfer && !t.aiChecked
-  );
+  const uncategorized = transactions.filter((t) => t.category === AI_CANDIDATE_CATEGORY && !t.isInternalTransfer);
+  const aiCandidates = uncategorized.filter((t) => !t.aiChecked);
+  // after adding categories the already-checked ones are worth another look
+  const aiRecheckCandidates = uncategorized.filter((t) => t.aiChecked);
 
-  const handleAiCategorize = async () => {
-    if (!onApplyAiCategories || aiCandidates.length === 0) return;
+  const handleAiCategorize = async (candidates: Transaction[] = aiCandidates) => {
+    if (!onApplyAiCategories || candidates.length === 0) return;
     setAiBusy(true);
     setAiMessage(null);
     let assigned = 0;
@@ -68,7 +72,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
       const names = categories.map((c) => c.name);
       // One representative per merchant: 30 Żabka payments cost one AI line, not 30
       const groups = new Map<string, Transaction[]>();
-      for (const t of aiCandidates) {
+      for (const t of candidates) {
         // sign in the key: a refund (+) and a purchase (−) at one merchant are judged separately
         const merchant = normalizeMerchantKey(t.recipient, t.title);
         const key = merchant ? `${merchant}|${Math.sign(t.amountInGrosze)}` : `id:${t.id}`;
@@ -98,7 +102,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
         (seconds) => setAiMessage(`${progress} — limit darmowego planu, czekam ${seconds} s…`)
       );
       setAiMessage(
-        `AI przypisało ${assigned} z ${aiCandidates.length} transakcji` +
+        `AI przypisało ${assigned} z ${candidates.length} transakcji` +
           (errors.length ? ` (błędy: ${errors.length}, szczegóły w logu add-onu)` : '')
       );
     } catch (err) {
@@ -140,6 +144,9 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 
   // Filtered transactions
   const filteredTransactions = transactions.filter((tx) => {
+    // Month from the top bar (unless the user asked for the whole period)
+    if (currentMonth && !wholePeriod && !tx.date.startsWith(currentMonth)) return false;
+
     // Search
     if (searchTerm) {
       const q = searchTerm.toLowerCase();
@@ -285,13 +292,24 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 
           {aiModel && aiCandidates.length > 0 && (
             <button
-              onClick={handleAiCategorize}
+              onClick={() => handleAiCategorize()}
               disabled={aiBusy}
               title={`Kategoryzuj ${aiCandidates.length} transakcji z "${AI_CANDIDATE_CATEGORY}" modelem ${aiModel}`}
               className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 font-semibold text-xs border border-emerald-200 dark:border-emerald-800/60 hover:bg-emerald-100 disabled:opacity-60 transition-colors cursor-pointer"
             >
               <Sparkles className={`w-3.5 h-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
               <span className="hidden sm:inline">{aiBusy ? 'AI myśli…' : `AI (${aiCandidates.length})`}</span>
+            </button>
+          )}
+          {aiModel && aiCandidates.length === 0 && aiRecheckCandidates.length > 0 && (
+            <button
+              onClick={() => handleAiCategorize(aiRecheckCandidates)}
+              disabled={aiBusy}
+              title={`AI już raz zostawiło te ${aiRecheckCandidates.length} transakcji w "${AI_CANDIDATE_CATEGORY}". Po dodaniu kategorii warto sprawdzić ponownie.`}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-xs border border-slate-200 dark:border-slate-700 hover:bg-slate-200 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${aiBusy ? 'animate-pulse' : ''}`} />
+              <span className="hidden sm:inline">{aiBusy ? 'AI myśli…' : `Sprawdź ponownie (${aiRecheckCandidates.length})`}</span>
             </button>
           )}
 
@@ -317,6 +335,15 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
 
         {/* Filter Pills */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar">
+          {currentMonth && (
+            <button
+              onClick={() => setWholePeriod((v) => !v)}
+              className="shrink-0 px-3 py-1.5 rounded-full font-semibold border cursor-pointer bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800"
+              title="Przełącz między wybranym miesiącem a wszystkimi transakcjami"
+            >
+              {wholePeriod ? '📅 Cały okres' : `📅 ${currentMonth}`}
+            </button>
+          )}
           {[
             { id: 'ALL', label: 'Wszystkie' },
             { id: 'RECEIPT', label: `🧾 Z paragonem (${totalReceiptsCount})` },

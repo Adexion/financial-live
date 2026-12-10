@@ -132,6 +132,33 @@ test('card payments at different merchants are not flagged as double charges', a
   assert.equal(anomalies.filter((x) => x.type === 'DOUBLE_CHARGE').length, 0);
 });
 
+test('a month view only analyses that month', async () => {
+  const { analyzeCadenceAndAnomalies, referenceDateForMonth } = await import('./cadenceGuard.ts');
+  const { DEFAULT_CATEGORIES } = await import('./categorizer.ts');
+  const txs = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-09-10;;LPP RESERVED 1  KATOWICE POL 2026-09-10;-99,99
+2026-09-10;;LPP RESERVED 1  KATOWICE POL 2026-09-10;-99,99
+2026-10-10;;SMYK 1  KATOWICE POL 2026-10-10;-45,00`).transactions;
+  const doubles = (m: string) =>
+    analyzeCadenceAndAnomalies(txs, DEFAULT_CATEGORIES, undefined, m).anomalies.filter((a) => a.type === 'DOUBLE_CHARGE').length;
+  assert.equal(doubles('2026-09'), 1);
+  assert.equal(doubles('2026-10'), 0);
+  // a past month is judged as of its last day, the running month as of today
+  assert.equal(referenceDateForMonth('2026-09', new Date(2026, 11, 10)).getDate(), 30);
+  assert.equal(referenceDateForMonth('2026-12', new Date(2026, 11, 10)).getDate(), 10);
+});
+
+test('new default categories are added to an existing database once, before "Inne Wydatki"', async () => {
+  const { DEFAULT_CATEGORIES, withAddedDefaultCategories } = await import('./categorizer.ts');
+  const old = DEFAULT_CATEGORIES.filter((c) => !['rozrywka_podroze', 'uslugi_zdrowie', 'dzieci', 'raty_kredyty', 'podatki_oplaty'].includes(c.id));
+  const migrated = withAddedDefaultCategories(old);
+  assert.equal(migrated.length, old.length + 5);
+  assert.equal(migrated[migrated.length - 1].name, 'Inne Wydatki');
+  assert.equal(withAddedDefaultCategories(migrated), migrated); // idempotent, same reference
+  // no new category plans with the "0 means 4" forecast fallback
+  assert.ok(migrated.every((c) => c.maxMonthlyOccurrences > 0));
+});
+
 test('learned user rules override built-in categories and fix flags', () => {
   const [tx] = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
 2026-10-01;FRYZJER ANNA 123;usluga;-80,00`).transactions;

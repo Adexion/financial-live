@@ -140,6 +140,13 @@ export const DEFAULT_CATEGORIES: CategoryContract[] = [
     maxMonthlyOccurrences: 10,
     sameDayAsOneEvent: true,
   },
+  // cadenceDays 0 = no "broken rhythm" alerts (not habits bought every few days);
+  // maxMonthlyOccurrences is the realistic monthly count the forecast plans with (0 would mean "4" there)
+  { id: 'rozrywka_podroze', name: 'Rozrywka i Podróże', icon: 'Ticket', color: '#EC4899', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 2, sameDayAsOneEvent: true },
+  { id: 'uslugi_zdrowie', name: 'Usługi i Zdrowie', icon: 'Scissors', color: '#14B8A6', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: true },
+  { id: 'dzieci', name: 'Dzieci', icon: 'Baby', color: '#F97316', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 2, sameDayAsOneEvent: true },
+  { id: 'raty_kredyty', name: 'Raty i Kredyty', icon: 'Landmark', color: '#6366F1', type: 'FIXED_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: false },
+  { id: 'podatki_oplaty', name: 'Podatki i Opłaty Bankowe', icon: 'Receipt', color: '#64748B', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: false },
   {
     id: 'inne_wydatki',
     name: 'Inne Wydatki',
@@ -289,12 +296,25 @@ export function normalizeMerchantKey(recipient: string, title: string = ''): str
   return tokens.slice(0, 2).join(' ');
 }
 
+/** Categories added after the first release: existing databases get them on load. */
+const ADDED_CATEGORY_IDS = ['rozrywka_podroze', 'uslugi_zdrowie', 'dzieci', 'raty_kredyty', 'podatki_oplaty'];
+
+/** Appends newly introduced default categories missing in a stored database (before "Inne Wydatki"). */
+export function withAddedDefaultCategories(categories: CategoryContract[]): CategoryContract[] {
+  const known = new Set(categories.flatMap((c) => [c.id, c.name]));
+  const missing = DEFAULT_CATEGORIES.filter((c) => ADDED_CATEGORY_IDS.includes(c.id) && !known.has(c.id) && !known.has(c.name));
+  if (missing.length === 0) return categories;
+  const inneIndex = categories.findIndex((c) => c.name === AI_CANDIDATE_CATEGORY);
+  const at = inneIndex >= 0 ? inneIndex : categories.length;
+  return [...categories.slice(0, at), ...missing, ...categories.slice(at)];
+}
+
 /** Derive behavioural flags from a category name (used for learned rules and manual edits). */
 export function flagsForCategory(category: string): Omit<CategorizationResult, 'category' | 'ruleMatched'> {
   const isSavings = category === 'Konto Oszczędnościowe & Lokaty';
   return {
     isInternalTransfer: category === 'Przelew Wewnętrzny' || isSavings,
-    isFixedCost: category === 'Koszty Stałe i Abonamenty',
+    isFixedCost: category === 'Koszty Stałe i Abonamenty' || category === 'Raty i Kredyty',
     isCashWithdrawal: category === 'Wypłata gotówki z bankomatu',
     isB2BCost: category === 'Koszty Firmowe (JDG)',
     isSavingsDeposit: isSavings,

@@ -16,6 +16,7 @@ import {
   applyUserRules,
   normalizeMerchantKey,
   upsertUserRule,
+  withAddedDefaultCategories,
   withCategory,
 } from './domain/categorizer.ts';
 import {
@@ -78,7 +79,7 @@ export default function App() {
         const parsed = JSON.parse(stored);
         // Note: the old code copied DEMO receipts onto real transactions by recipient name - removed.
         if (parsed.transactions && parsed.categories) {
-          return parsed;
+          return { ...parsed, categories: withAddedDefaultCategories(parsed.categories) };
         }
       }
     } catch (e) {
@@ -217,7 +218,8 @@ export default function App() {
           lastSyncedRef.current = sharedJson(remote.db);
           markDirty(false);
           // cloudSync is per device: keep this browser's own Google account state
-          setDbState({ ...remote.db, cloudSync: local.cloudSync });
+          // new default categories reach existing databases here (the diff is then saved back)
+          setDbState({ ...remote.db, categories: withAddedDefaultCategories(remote.db.categories), cloudSync: local.cloudSync });
         }
         localStorage.setItem(SERVER_SEEN_STORAGE_KEY, '1');
         if (!cancelled) setServerStatus('ready');
@@ -309,8 +311,8 @@ export default function App() {
 
   // Cadence alerts count for navigation badge
   const cadenceAnalysis = useMemo(() => {
-    return analyzeCadenceAndAnomalies(dbState.transactions, dbState.categories);
-  }, [dbState.transactions, dbState.categories]);
+    return analyzeCadenceAndAnomalies(dbState.transactions, dbState.categories, undefined, selectedMonth);
+  }, [dbState.transactions, dbState.categories, selectedMonth]);
 
   // Database mutations
   const handleImportTransactions = (newTxs: Transaction[]) => {
@@ -535,6 +537,7 @@ export default function App() {
           <TransactionsTab
             transactions={dbState.transactions}
             categories={dbState.categories}
+            currentMonth={selectedMonth}
             onImportTransactions={handleImportTransactions}
             onUpdateTransaction={handleUpdateTransaction}
             onDeleteTransaction={handleDeleteTransaction}

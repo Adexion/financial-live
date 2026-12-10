@@ -19,16 +19,27 @@ export interface CadenceAnalysisResult {
   totalProjectedExcessGrosze: number;
 }
 
+/** Last day of a past month, today for the running month (local time, no UTC shift). */
+export function referenceDateForMonth(month: string, now: Date = new Date()): Date {
+  const [year, monthNo] = month.split('-').map(Number);
+  const lastDay = new Date(year, monthNo, 0, 12);
+  return now < lastDay && now.getFullYear() === year && now.getMonth() === monthNo - 1 ? now : lastDay;
+}
+
 /**
  * Cadence Guard Engine: Analyzes purchase frequencies, broken rhythms,
  * budget leaks, double charges, and subscription price spikes.
  */
 export function analyzeCadenceAndAnomalies(
-  transactions: Transaction[],
+  allTransactions: Transaction[],
   categories: CategoryContract[],
-  referenceDateStr?: string // default current date
+  referenceDateStr?: string, // default current date
+  /** YYYY-MM: analyse that month (pace as of its last day, or today for the running month) */
+  month?: string
 ): CadenceAnalysisResult {
-  const refDate = referenceDateStr ? new Date(referenceDateStr) : new Date();
+  const refDate = referenceDateStr ? new Date(referenceDateStr) : month ? referenceDateForMonth(month) : new Date();
+  // nothing after the analysed month may influence it (e.g. a later price is not a spike "now")
+  const transactions = month ? allTransactions.filter((t) => t.date <= `${month}-31`) : allTransactions;
   const currentYear = refDate.getFullYear();
   const currentMonth = refDate.getMonth(); // 0-indexed
   const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
@@ -189,7 +200,8 @@ export function analyzeCadenceAndAnomalies(
 
   return {
     alerts,
-    anomalies,
+    // a month view shows only anomalies that happened in that month
+    anomalies: month ? anomalies.filter((a) => a.date.startsWith(month)) : anomalies,
     totalProjectedExcessGrosze,
   };
 }
