@@ -1,5 +1,5 @@
 name: FinGuard
-version: "1.4.0"
+version: "1.4.1"
 slug: finguard
 description: Budżet domowy - import CSV z banków, reguły kategorii i kategoryzacja AI (lokalny LLM)
 arch:

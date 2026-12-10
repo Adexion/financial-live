@@ -17,8 +17,10 @@ export const AndroidFrame: React.FC<AndroidFrameProps> = ({
 
   if (!isFrameEnabled) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-[#121316] text-slate-900 dark:text-slate-100 transition-colors">
-        <div className="max-w-4xl mx-auto min-h-screen flex flex-col relative shadow-2xl bg-white dark:bg-[#1a1c20] border-x border-slate-200 dark:border-slate-800">
+      // Exactly one screen high: tabs scroll inside, so the top bar and the bottom navigation stay
+      // on screen (dvh follows the mobile browser's collapsing address bar)
+      <div className="h-screen h-[100dvh] overflow-hidden bg-slate-50 dark:bg-[#121316] text-slate-900 dark:text-slate-100 transition-colors">
+        <div className="max-w-4xl mx-auto h-full flex flex-col relative shadow-2xl bg-white dark:bg-[#1a1c20] border-x border-slate-200 dark:border-slate-800">
           {children}
         </div>
       </div>
