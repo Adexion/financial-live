@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parsePlnToGrosze, parseAmountToGroszeStrict } from './types.ts';
-import { categorizeTransaction, applyUserRules, normalizeMerchantKey, upsertUserRule, withCategory } from './categorizer.ts';
+import {
+  categorizeTransaction,
+  applyUserRules,
+  normalizeMerchantKey,
+  upsertUserRule,
+  withCategory,
+  DEFAULT_CATEGORIES,
+  withAddedDefaultCategories,
+} from './categorizer.ts';
 import { parseBankCsv, normalizeDate } from './csvParser.ts';
 
 test('amounts with thousand separators parse correctly', () => {
@@ -157,6 +165,45 @@ test('new default categories are added to an existing database once, before "Inn
   assert.equal(withAddedDefaultCategories(migrated), migrated); // idempotent, same reference
   // no new category plans with the "0 means 4" forecast fallback
   assert.ok(migrated.every((c) => c.maxMonthlyOccurrences > 0));
+});
+
+test('known shops land in their own categories, utility e-BOK is a fixed cost', () => {
+  const cat = (title: string) => categorizeTransaction('Brak danych odbiorcy', title, -10000).category;
+  assert.equal(cat('ebok.myorlen.pl  Warszawa POL 2026-12-04'), 'Koszty Stałe i Abonamenty');
+  assert.equal(cat('ORLEN STACJA NR 123 ZABRZE POL 2026-12-04'), 'Auto i Paliwo');
+  assert.equal(cat('SMYK SPOLKA AKCYJNA 01  KATOWICE POL 2026-12-06'), 'Dzieci');
+  assert.equal(cat('HOME AND YOU 157  KATOWICE POL 2026-12-06'), 'Dom i Remont');
+  assert.equal(cat('PAYPAL *PMNTSBVEATS  4029357733 NLD 2026-12-04'), 'Jedzenie i Dostawa');
+  assert.equal(cat('Maxi Zoo Polska Sp  z Plac Teatralny 12 Zabrz e POL 2026-12-05'), 'Zwierzęta');
+  assert.ok(withAddedDefaultCategories(DEFAULT_CATEGORIES.filter((c) => c.id !== 'zwierzeta')).some((c) => c.name === 'Zwierzęta'));
+});
+
+test('cadence guard: purchase date from the card title, compared with the own norm, no extrapolation', async () => {
+  const { analyzeCadenceAndAnomalies, purchaseDateOf } = await import('./cadenceGuard.ts');
+  const row = (date: string, title: string, zl: number) =>
+    ({ ...parseBankCsv(`Data;Odbiorca;Tytuł;Kwota\n${date};;${title};-${zl},00`).transactions[0], category: 'Dom i Remont' });
+  // booked on 12-01, bought on 11-29: belongs to November
+  assert.equal(purchaseDateOf(row('2026-12-01', 'IKEA Katowice  Katowice POL 2026-11-29', 100)), '2026-11-29');
+  assert.equal(purchaseDateOf(row('2026-12-01', 'Przelew', 100)), '2026-12-01');
+
+  // usual 300 zł/month in Dom i Remont; in December 3 shops for 612 zł by the 10th
+  const history = ['2026-09', '2026-10', '2026-11'].map((m) => row(`${m}-15`, `IKEA Katowice  Katowice POL ${m}-14`, 300));
+  const dec = [
+    row('2026-12-08', 'IKEA Katowice  Katowice POL 2026-12-06', 465),
+    row('2026-12-06', 'Action A032  Zabrze POL 2026-12-04', 107),
+    row('2026-12-09', 'LAWENDOWA WERANDA ZABRZE POL 2026-12-08', 40),
+  ];
+  const cats = DEFAULT_CATEGORIES.map((c) => (c.name === 'Dom i Remont' ? { ...c, cadenceDays: 30, maxMonthlyOccurrences: 1 } : c));
+  const { alerts } = analyzeCadenceAndAnomalies([...history, ...dec], cats, '2026-12-10T12:00:00');
+  const dom = alerts.find((a) => a.categoryName === 'Dom i Remont');
+  assert.ok(dom);
+  // the excess is what was really spent above the norm to date (612 - 300*10/31), not a month-end projection
+  assert.equal(dom.projectedExcessGrosze, 61200 - Math.round((30000 * 10) / 31));
+  assert.equal(dom.actualMonthlyCount, 3);
+
+  // within the norm: no alert
+  const calm = analyzeCadenceAndAnomalies([...history, dec[1]], cats, '2026-12-10T12:00:00').alerts;
+  assert.equal(calm.find((a) => a.categoryName === 'Dom i Remont'), undefined);
 });
 
 test('monthly ZUS is detected from transfers, corrections ignored', async () => {

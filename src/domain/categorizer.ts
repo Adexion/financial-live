@@ -145,6 +145,7 @@ export const DEFAULT_CATEGORIES: CategoryContract[] = [
   { id: 'rozrywka_podroze', name: 'Rozrywka i Podróże', icon: 'Ticket', color: '#EC4899', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 2, sameDayAsOneEvent: true },
   { id: 'uslugi_zdrowie', name: 'Usługi i Zdrowie', icon: 'Scissors', color: '#14B8A6', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: true },
   { id: 'dzieci', name: 'Dzieci', icon: 'Baby', color: '#F97316', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 2, sameDayAsOneEvent: true },
+  { id: 'zwierzeta', name: 'Zwierzęta', icon: 'PawPrint', color: '#A16207', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: true },
   { id: 'raty_kredyty', name: 'Raty i Kredyty', icon: 'Landmark', color: '#6366F1', type: 'FIXED_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: false },
   { id: 'podatki_oplaty', name: 'Podatki i Opłaty Bankowe', icon: 'Receipt', color: '#64748B', type: 'LIFE_COST', cadenceDays: 0, maxMonthlyOccurrences: 1, sameDayAsOneEvent: false },
   {
@@ -188,6 +189,22 @@ const FIXED_COSTS_KEYWORDS = [
   'PLAY',
   'ORANGE',
   'T-MOBILE',
+  // utility bills (gas / electricity e-BOK), checked before ORLEN fuel stations
+  'MYORLEN',
+  'EBOK',
+  'PGNIG',
+  'PGE',
+  'ENEA',
+  'ENERGA',
+  'FORTUM',
+];
+
+/** Known shops of categories added later; checked before the generic keyword groups. */
+const MERCHANT_CATEGORY_KEYWORDS: Array<{ category: string; keywords: string[] }> = [
+  { category: 'Dzieci', keywords: ['SMYK', 'ŚWIAT ZABAWEK', 'SWIAT ZABAWEK', 'TOYS', 'ZABAWKI', '5.10.15', 'COCCODRILLO'] },
+  { category: 'Zwierzęta', keywords: ['MAXI ZOO', 'ZOOPLUS', 'KAKADU', 'ZOOLOGICZNY', 'WETERYNARI', 'VET'] },
+  { category: 'Jedzenie i Dostawa', keywords: ['PMNTSBVEATS', 'UBEREATS', 'UBER *EATS', 'BOLT FOOD'] },
+  { category: 'Dom i Remont', keywords: ['HOME AND YOU', 'HOMEANDYOU', 'HOME&YOU', 'AGATA MEBLE', 'BLACK RED WHITE', 'DUKA', 'SINSAY HOME'] },
 ];
 
 // B2B business costs keywords
@@ -297,7 +314,7 @@ export function normalizeMerchantKey(recipient: string, title: string = ''): str
 }
 
 /** Categories added after the first release: existing databases get them on load. */
-const ADDED_CATEGORY_IDS = ['rozrywka_podroze', 'uslugi_zdrowie', 'dzieci', 'raty_kredyty', 'podatki_oplaty'];
+const ADDED_CATEGORY_IDS = ['rozrywka_podroze', 'uslugi_zdrowie', 'dzieci', 'zwierzeta', 'raty_kredyty', 'podatki_oplaty'];
 
 /** Appends newly introduced default categories missing in a stored database (before "Inne Wydatki"). */
 export function withAddedDefaultCategories(categories: CategoryContract[]): CategoryContract[] {
@@ -496,6 +513,20 @@ export function categorizeTransaction(
   }
 
   // 5. Living Costs by Keywords
+  for (const { category, keywords } of MERCHANT_CATEGORY_KEYWORDS) {
+    const kw = keywords.find((k) => hasKeyword(combined, k));
+    if (kw) {
+      return {
+        category,
+        isInternalTransfer: false,
+        isFixedCost: false,
+        isCashWithdrawal: false,
+        isB2BCost: false,
+        ruleMatched: `Słowo kluczowe: ${category} (${kw})`,
+      };
+    }
+  }
+
   // Supermarkety (Biedronka, Lidl, Auchan, Kaufland, Dino, Żabka)
   if (
     hasKeyword(combined,'BIEDRONKA') ||

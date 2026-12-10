@@ -125,7 +125,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             </div>
             {totalProjectedExcessGrosze > 0 && (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-100 dark:bg-red-950/80 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800">
-                Ucieka: ~{formatGrosze(totalProjectedExcessGrosze)}/msc
+                Ponad normę: {formatGrosze(totalProjectedExcessGrosze)}
               </span>
             )}
           </div>
@@ -146,7 +146,15 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       {alert.message}
                     </h2>
                     <span className="text-[11px] text-red-700 dark:text-red-300 font-medium">
-                      Średni odstęp: <strong className="underline">co {alert.actualIntervalDays} dni</strong> (kontrakt: max raz na {alert.contractIntervalDays} dni)
+                      {alert.usual ? (
+                        <>
+                          <strong className="underline">{alert.actualMonthlyCount} dni z zakupami</strong> (zwykle ~{alert.usual.usualEventsToDate} do dziś, ok. {formatGrosze(alert.usual.usualToDateGrosze)})
+                        </>
+                      ) : (
+                        <>
+                          <strong className="underline">{alert.actualMonthlyCount} razy</strong> (limit: {alert.contractMaxCount}/mies.)
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>

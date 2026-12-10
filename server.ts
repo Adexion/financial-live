@@ -178,6 +178,12 @@ async function categorizeBatch(
       'adresie (np. SBX = Starbucks, AMIC/ORLEN/BP/SHELL/CIRCLE K/MOYA = stacja paliw, parkingi i strefy ' +
       'płatnego parkowania = auto, sąd/urząd/opłata skarbowa = opłaty urzędowe, rehabilitacja/przychodnia/' +
       'fryzjer = usługi i zdrowie, galerie handlowe i sklepy odzieżowe = zakupy).',
+    'Uważaj na pułapki: ebok.myorlen.pl / PGNiG / Tauron / PGE / Enea = rachunek za gaz lub prąd (koszty ' +
+      'stałe), NIE paliwo ani zakupy; SMYK / sklepy z zabawkami = dzieci; Home&You / JYSK / IKEA / Agata / ' +
+      'Action = dom; PAYPAL *PMNTSBVEATS / Uber Eats / Bolt Food / Pyszne / Glovo = jedzenie z dostawą; ' +
+      'Maxi Zoo / zooplus / Kakadu / weterynarz = zwierzęta (jeśli jest taka kategoria). Kategoria zakupów ' +
+      'internetowych tylko dla sklepów ogólnych (Allegro, Amazon, Temu, odzież), nie dla rzeczy, które mają ' +
+      'własną kategorię.',
     '"Inne Wydatki" tylko wtedy, gdy z opisu nie da się nic wywnioskować, np. przelew do osoby prywatnej ' +
       'bez tytułu albo sam numer referencyjny.',
     'Odpowiedz wyłącznie obiektem JSON w formacie {"<id>": "<kategoria>", ...} bez komentarzy.',

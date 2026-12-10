@@ -118,6 +118,8 @@ export interface CadenceGuardAlert {
   contractMaxCount: number;
   projectedExcessGrosze: number;
   projectedExcessOccurrences: number;
+  /** Set when compared with the user's own previous months instead of the contract */
+  usual?: { usualToDateGrosze: number; usualEventsToDate: number };
   severity: 'CRITICAL' | 'WARNING';
   message: string;
   details: string;

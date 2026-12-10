@@ -13,6 +13,16 @@ const merchantOf = (t: Transaction) =>
 const merchantLabel = (t: Transaction) =>
   t.recipient && t.recipient !== 'Brak danych odbiorcy' ? t.recipient : t.title;
 
+const CARD_DATE_RE = /(\d{4}-\d{2}-\d{2})\s*$/;
+
+/** Card payments are booked 1-3 days later; their title ends with the real purchase date. */
+export function purchaseDateOf(t: Transaction): string {
+  const match = CARD_DATE_RE.exec(t.title.trim());
+  if (!match) return t.date;
+  const lagDays = (Date.parse(t.date) - Date.parse(match[1])) / 86_400_000;
+  return lagDays >= 0 && lagDays <= 10 ? match[1] : t.date;
+}
+
 export interface CadenceAnalysisResult {
   alerts: CadenceGuardAlert[];
   anomalies: FinancialAnomaly[];
@@ -46,83 +56,88 @@ export function analyzeCadenceAndAnomalies(
   const dayOfMonth = Math.max(1, refDate.getDate());
   const yearMonthPrefix = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
 
-  // Filter current month expenses (excluding internal transfers)
-  const currentMonthExpenses = transactions.filter(t => 
-    t.date.startsWith(yearMonthPrefix) && 
-    t.amountInGrosze < 0 && 
-    !t.isInternalTransfer
-  );
+  const monthKey = (offset: number) => {
+    const d = new Date(currentYear, currentMonth - offset, 1, 12);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+  // Expenses by the day of the purchase (card rows are booked days later), excluding transfers
+  const expenses = transactions
+    .filter((t) => t.amountInGrosze < 0 && !t.isInternalTransfer)
+    .map((t) => ({ t, day: purchaseDateOf(t) }));
+  const monthsWithData = new Set(transactions.map((t) => purchaseDateOf(t).slice(0, 7)));
+  // up to 3 previous months present in the imported data: the user's own norm
+  const historyMonths = [1, 2, 3].map(monthKey).filter((m) => monthsWithData.has(m));
 
   const alerts: CadenceGuardAlert[] = [];
   let totalProjectedExcessGrosze = 0;
 
-  // 1. Analyze Cadence Contracts per Category
+  // 1. Spending pace per category vs the user's norm (or vs the contract, without history)
   for (const cat of categories) {
     if (cat.type !== 'LIFE_COST') continue; // Cadence guard monitors living costs
     if (!cat.cadenceDays || cat.cadenceDays <= 0) continue;
+    const inCategory = expenses.filter(({ t }) => t.category === cat.name || t.category === cat.id);
+    const summarize = (rows: typeof inCategory) => ({
+      spent: rows.reduce((sum, r) => sum + Math.abs(r.t.amountInGrosze), 0),
+      events: cat.sameDayAsOneEvent ? new Set(rows.map((r) => r.day)).size : rows.length,
+    });
 
-    const catTxs = currentMonthExpenses.filter(t => t.category === cat.name || t.category === cat.id);
-    if (catTxs.length === 0) continue;
+    const now = summarize(
+      inCategory.filter((r) => r.day.startsWith(yearMonthPrefix) && Number(r.day.slice(8, 10)) <= dayOfMonth)
+    );
+    if (now.events === 0) continue;
+    const actualIntervalDays = Number((dayOfMonth / now.events).toFixed(1));
 
-    // Group by date if sameDayAsOneEvent is enabled
-    let eventsList: Array<{ date: string; totalGrosze: number }> = [];
-    if (cat.sameDayAsOneEvent) {
-      const byDate = new Map<string, number>();
-      for (const t of catTxs) {
-        const existing = byDate.get(t.date) || 0;
-        byDate.set(t.date, existing + Math.abs(t.amountInGrosze));
-      }
-      eventsList = Array.from(byDate.entries())
-        .sort((a, b) => a[0].localeCompare(b[0]))
-        .map(([date, totalGrosze]) => ({ date, totalGrosze }));
-    } else {
-      eventsList = catTxs.map(t => ({ date: t.date, totalGrosze: Math.abs(t.amountInGrosze) }));
-    }
+    if (historyMonths.length > 0) {
+      const history = historyMonths.map((m) => summarize(inCategory.filter((r) => r.day.startsWith(m))));
+      const usualMonthly = Math.round(history.reduce((s, h) => s + h.spent, 0) / history.length);
+      const usualEventsMonthly = history.reduce((s, h) => s + h.events, 0) / history.length;
+      const usualToDate = Math.round((usualMonthly * dayOfMonth) / daysInMonth);
+      const usualEventsToDate = Math.round((usualEventsMonthly * dayOfMonth) / daysInMonth);
+      const overspend = now.spent - usualToDate;
+      // one bigger shopping early in the month is not a broken habit
+      const isOver =
+        (now.spent > usualMonthly && now.spent - usualMonthly >= 5000) ||
+        (dayOfMonth >= 7 && overspend >= Math.max(10000, usualToDate * 0.3));
+      if (!isOver) continue;
 
-    const actualCount = eventsList.length;
-    if (actualCount === 0) continue;
-
-    const totalCategorySpent = eventsList.reduce((sum, e) => sum + e.totalGrosze, 0);
-    const avgEventGrosze = Math.round(totalCategorySpent / actualCount);
-
-    // Calculate actual delta t (average interval in days)
-    // If only 1 event, delta t is daysElapsed; if multiple, daysElapsed / actualCount
-    const actualIntervalDays = Number((dayOfMonth / actualCount).toFixed(1));
-
-    // Pace projection for entire month
-    const projectedMonthEndCount = Math.round((actualCount / dayOfMonth) * daysInMonth);
-    const excessOccurrences = Math.max(0, projectedMonthEndCount - cat.maxMonthlyOccurrences);
-
-    // Check if rhythm is broken:
-    // Either actual interval is noticeably shorter than target interval (e.g. buying every 2 days instead of 7)
-    // or projected count strictly exceeds contract limit
-    const isRhythmBroken = 
-      (actualCount >= 2 && actualIntervalDays < cat.cadenceDays * 0.75) ||
-      excessOccurrences > 0;
-
-    if (isRhythmBroken) {
-      const projectedExcessGrosze = excessOccurrences * avgEventGrosze;
-      totalProjectedExcessGrosze += projectedExcessGrosze;
-
-      const severity = excessOccurrences >= 2 || actualIntervalDays <= cat.cadenceDays * 0.5 
-        ? 'CRITICAL' 
-        : 'WARNING';
-
+      totalProjectedExcessGrosze += overspend;
       alerts.push({
         id: `cadence-alert-${cat.id}`,
         categoryId: cat.id,
         categoryName: cat.name,
         actualIntervalDays,
         contractIntervalDays: cat.cadenceDays,
-        actualMonthlyCount: actualCount,
+        actualMonthlyCount: now.events,
         contractMaxCount: cat.maxMonthlyOccurrences,
-        projectedExcessGrosze,
-        projectedExcessOccurrences: excessOccurrences,
-        severity,
-        message: `Złamany rytm w kategorii „${cat.name}”`,
-        details: `Kupujesz średnio co ${actualIntervalDays} dni (zamiast planowanych ${cat.cadenceDays} dni). Przy tym tempie do końca miesiąca ucieknie dodatkowo ${formatGrosze(projectedExcessGrosze)} (${excessOccurrences} nadmiarowych wizyt).`,
+        projectedExcessGrosze: overspend,
+        projectedExcessOccurrences: Math.max(0, now.events - usualEventsToDate),
+        severity: now.spent > usualMonthly || overspend >= usualToDate * 0.6 ? 'CRITICAL' : 'WARNING',
+        message: `Więcej niż zwykle: „${cat.name}”`,
+        details: `Do ${dayOfMonth}. dnia wydałeś ${formatGrosze(now.spent)} (${now.events} dni z zakupami). Zwykle do tego dnia ok. ${formatGrosze(usualToDate)} i ${usualEventsToDate} dni z zakupami (średnio ${formatGrosze(usualMonthly)}/mies. z ${historyMonths.length} poprzednich mies.). To ${formatGrosze(overspend)} ponad Twoją normę.`,
+        usual: { usualToDateGrosze: usualToDate, usualEventsToDate },
       });
+      continue;
     }
+
+    // No history yet: only what already happened against the contract, never an extrapolation
+    const excessOccurrences = Math.max(0, now.events - cat.maxMonthlyOccurrences);
+    if (excessOccurrences === 0) continue;
+    const projectedExcessGrosze = Math.round((now.spent / now.events) * excessOccurrences);
+    totalProjectedExcessGrosze += projectedExcessGrosze;
+    alerts.push({
+      id: `cadence-alert-${cat.id}`,
+      categoryId: cat.id,
+      categoryName: cat.name,
+      actualIntervalDays,
+      contractIntervalDays: cat.cadenceDays,
+      actualMonthlyCount: now.events,
+      contractMaxCount: cat.maxMonthlyOccurrences,
+      projectedExcessGrosze,
+      projectedExcessOccurrences: excessOccurrences,
+      severity: excessOccurrences >= 2 ? 'CRITICAL' : 'WARNING',
+      message: `Złamany rytm w kategorii „${cat.name}”`,
+      details: `Już ${now.events} razy w tym miesiącu, a limit to ${cat.maxMonthlyOccurrences}. Nadmiarowe zakupy kosztowały ok. ${formatGrosze(projectedExcessGrosze)}.`,
+    });
   }
 
   // 2. Financial Anomalies: Double Charges & Subscription Spikes
