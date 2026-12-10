@@ -36,8 +36,8 @@ Działa z każdym serwerem zgodnym z API OpenAI (`/v1/chat/completions`):
 |---|---|---|---|---|
 | **Ollama na PC/serwerze w domu** (zalecane) | lokalnie | dane nie wychodzą z domu | `http://192.168.1.50:11434/v1` | `qwen2.5:7b` |
 | Ollama na samym HA (N100 / mini-PC) | lokalnie | j.w. | `http://<host-addonu-ollama>:11434/v1` | `qwen2.5:3b` |
-| Groq (darmowy limit) | chmura | opisy transakcji idą do dostawcy | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
-| Google Gemini (darmowy limit) | chmura | j.w.; darmowy plan może służyć do trenowania modeli | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` |
+| Groq (darmowy limit, sprawdzone) | chmura | opisy transakcji idą do dostawcy | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` |
+| Google Gemini (darmowy limit) | chmura | j.w.; darmowy plan może służyć do trenowania modeli | `https://generativelanguage.googleapis.com/v1beta/openai` | aktualny model „Flash” z listy w AI Studio |
 
 Dla chmury wpisz klucz w `llm_api_key`. Na Raspberry Pi lokalny model będzie bardzo wolny,
 wtedy lepiej postawić Ollamę na komputerze w sieci domowej.
