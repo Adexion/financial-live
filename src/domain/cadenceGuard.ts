@@ -1,5 +1,17 @@
 import type { Transaction, CategoryContract, CadenceGuardAlert, FinancialAnomaly } from './types.ts';
 import { formatGrosze } from './types.ts';
+import { normalizeMerchantKey } from './categorizer.ts';
+
+/**
+ * Who was paid. Card payments often have no recipient (merchant sits in the title), so comparing
+ * raw recipients made every card payment "the same merchant" and produced false double charges.
+ */
+const merchantOf = (t: Transaction) =>
+  normalizeMerchantKey(t.recipient, t.title) ||
+  // no stable key: compare the text without dates / reference numbers, which differ per row
+  `${t.recipient}|${t.title}`.replace(/\d[\d\-./]*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const merchantLabel = (t: Transaction) =>
+  t.recipient && t.recipient !== 'Brak danych odbiorcy' ? t.recipient : t.title;
 
 export interface CadenceAnalysisResult {
   alerts: CadenceGuardAlert[];
@@ -105,20 +117,24 @@ export function analyzeCadenceAndAnomalies(
   // 2. Financial Anomalies: Double Charges & Subscription Spikes
   const anomalies: FinancialAnomaly[] = [];
 
-  // Double charges check: same recipient and same amount within 48h
-  const sortedExpenses = [...transactions]
-    .filter(t => t.amountInGrosze < 0 && !t.isInternalTransfer)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  // Double charges check: same merchant and same amount within 48h. Grouped first, so other
+  // payments made in between (common on a busy day) do not hide a real double charge.
+  const expenseGroups = new Map<string, Transaction[]>();
+  for (const t of transactions) {
+    if (t.amountInGrosze >= 0 || t.isInternalTransfer) continue;
+    const key = `${merchantOf(t)}|${t.amountInGrosze}`;
+    const group = expenseGroups.get(key) || [];
+    group.push(t);
+    expenseGroups.set(key, group);
+  }
+  const pairs: [Transaction, Transaction][] = [];
+  expenseGroups.forEach((group) => {
+    group.sort((a, b) => a.date.localeCompare(b.date));
+    for (let i = 0; i < group.length - 1; i++) pairs.push([group[i], group[i + 1]]);
+  });
 
-  for (let i = 0; i < sortedExpenses.length - 1; i++) {
-    const t1 = sortedExpenses[i];
-    const t2 = sortedExpenses[i + 1];
-
-    if (
-      t1.recipient.trim().toLowerCase() === t2.recipient.trim().toLowerCase() &&
-      t1.amountInGrosze === t2.amountInGrosze &&
-      t1.id !== t2.id
-    ) {
+  for (const [t1, t2] of pairs) {
+    if (t1.id !== t2.id) {
       const d1 = new Date(t1.date).getTime();
       const d2 = new Date(t2.date).getTime();
       const diffHours = Math.abs(d2 - d1) / (1000 * 60 * 60);
@@ -127,7 +143,7 @@ export function analyzeCadenceAndAnomalies(
         anomalies.push({
           id: `anomaly-double-${t1.id}`,
           type: 'DOUBLE_CHARGE',
-          title: `Podejrzenie podwójnego obciążenia: ${t1.recipient}`,
+          title: `Podejrzenie podwójnego obciążenia: ${merchantLabel(t1)}`,
           description: `Wykryto dwie identyczne transakcje na kwotę ${formatGrosze(t1.amountInGrosze)} w odstępie poniżej 48h (${t1.date} i ${t2.date}).`,
           date: t2.date,
           amountGrosze: Math.abs(t1.amountInGrosze),
@@ -141,7 +157,7 @@ export function analyzeCadenceAndAnomalies(
   const fixedCostTxs = transactions.filter(t => t.isFixedCost || t.category === 'Koszty Stałe i Abonamenty');
   const groupedByRecipient = new Map<string, Transaction[]>();
   for (const t of fixedCostTxs) {
-    const key = t.recipient.trim().toLowerCase();
+    const key = merchantOf(t);
     const list = groupedByRecipient.get(key) || [];
     list.push(t);
     groupedByRecipient.set(key, list);
@@ -161,7 +177,7 @@ export function analyzeCadenceAndAnomalies(
         anomalies.push({
           id: `anomaly-sub-spike-${latest.id}`,
           type: 'SUBSCRIPTION_SPIKE',
-          title: `Skok ceny subskrypcji: ${latest.recipient}`,
+          title: `Skok ceny subskrypcji: ${merchantLabel(latest)}`,
           description: `Koszt wzrósł o ${percentIncrease}% (z ${formatGrosze(prevAmt)} na ${formatGrosze(latestAmt)}).`,
           date: latest.date,
           amountGrosze: latestAmt - prevAmt,

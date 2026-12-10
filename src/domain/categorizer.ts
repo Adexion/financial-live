@@ -224,10 +224,45 @@ export function hasKeyword(upperText: string, keyword: string): boolean {
 }
 
 const MERCHANT_STOPWORDS = new Set([
-  'ZAKUP', 'PRZY', 'UŻYCIU', 'UZYCIU', 'KARTY', 'KARTA', 'KARTĄ','PŁATNOŚĆ', 'PLATNOSC',
+  'ZAKUP', 'PRZY', 'UŻYCIU', 'UZYCIU', 'KARTY', 'KARTA', 'KARTĄ', 'PŁATNOŚĆ', 'PLATNOSC',
   'BLIK', 'TRANSAKCJA', 'PRZELEW', 'NR', 'REF', 'PL', 'POL', 'POLSKA', 'SP', 'Z', 'O', 'OO', 'SA',
   'WWW', 'COM', 'PAYU', 'PAYPRO', 'DOTPAY', 'TPAY', 'PRZELEWY24', 'OPERACJA', 'TYTUŁ', 'TYTUL',
+  'PAYPAL', 'SPÓŁKA', 'SPOLKA', 'AKCYJNA', 'UL',
+  // generic shop nouns: "STACJA PALIW ORLEN" must key on ORLEN, "SKLEP SPOZYWCZY" alone on nothing
+  'STACJA', 'PALIW', 'PALIWA', 'SKLEP', 'SPOZYWCZY', 'SPOŻYWCZY', 'KIOSK', 'ZWROT', 'APTEKA', 'MARKET',
 ]);
+
+/**
+ * Titles that describe a payment TYPE, not a merchant ("Płatność web - kod mobilny", "Przelew na
+ * telefon", interest, tax): learning a rule from them would move unrelated payments.
+ * Whole words only, so merchant names like "PRZELEWY24" or "BLIKOWO" are not caught.
+ */
+const GENERIC_TITLE_RE = new RegExp(
+  `(?<![${WORD_CHARS}])(?:PRZELEW|PŁATNOŚĆ WEB|PLATNOSC WEB|KOD MOBILNY|NA TELEFON|BLIK|ODSETKI|ODSETEK|ODS\\.|` +
+    `PODATEK|KAPITALIZACJA|PROWIZJA|OPŁATA ZA|OPLATA ZA|WYPŁATA|WYPLATA|WPŁATA|WPLATA)(?![${WORD_CHARS}])`
+);
+
+/**
+ * Card payment titles look like "AUCHAN POLSKA SP. Z O.O.  KATOWICE POL 2026-10-01": the merchant
+ * is before the double space. Without a double space ("ROSSMANN 123 KATOWICE POL 2026-10-01") the
+ * word right before "<COUNTRY> <date>" is the city and is dropped too, so a key never becomes a city.
+ */
+function merchantPartOfCardTitle(upperTitle: string): string {
+  const doubleSpace = upperTitle.search(/\s{2,}/);
+  if (doubleSpace > 0) return upperTitle.slice(0, doubleSpace);
+  const countryDate = upperTitle.search(/\s[A-Z]{3}\s\d{4}-\d{2}-\d{2}/);
+  if (countryDate <= 0) return upperTitle;
+  const beforeCountry = upperTitle.slice(0, countryDate).trim();
+  const lastSpace = beforeCountry.lastIndexOf(' ');
+  return lastSpace > 0 ? beforeCountry.slice(0, lastSpace) : '';
+}
+
+/** Title tokens: store numbers like "Z1234" are noise. Recipients keep mixed tokens ("4F", "ORLEN24"). */
+function merchantTokens(text: string, fromTitle: boolean): string[] {
+  return text
+    .split(new RegExp(`[^${WORD_CHARS}]+`))
+    .filter((t) => t.length >= 2 && !(fromTitle ? /\d/ : /^\d+$/).test(t) && !MERCHANT_STOPWORDS.has(t));
+}
 const MISSING_RECIPIENT = 'Brak danych odbiorcy';
 
 /** Transactions in this category are the ones offered to the AI. */
@@ -237,18 +272,19 @@ export const AI_CANDIDATE_CATEGORY = 'Inne Wydatki';
 const AMOUNT_CONDITIONAL_MERCHANTS = ['APTEKA SĄSIEDZKA', 'APTEKA SASIEDZKA'];
 
 /**
- * Stable merchant key used by learned rules: first two meaningful words of the RECIPIENT,
- * without numbers and payment-gateway noise. Returns '' (= do not learn) when there is no
- * recipient: titles like "Płatność web - kod mobilny" or "Przelew na telefon" are generic and a
- * rule learned from them would recategorize unrelated payments.
+ * Stable merchant key used by learned rules and anomaly grouping: first two meaningful words of
+ * the recipient or, when the bank leaves the recipient empty (card payments), of the merchant
+ * part of the title. Returns '' (= do not learn) for generic payment-type titles and for
+ * merchants whose built-in rule depends on the amount.
  */
-export function normalizeMerchantKey(recipient: string, _title: string = ''): string {
-  if (!recipient || recipient === MISSING_RECIPIENT) return '';
-  const upper = recipient.toUpperCase();
-  if (AMOUNT_CONDITIONAL_MERCHANTS.some((m) => upper.includes(m))) return '';
-  const tokens = upper
-    .split(new RegExp(`[^${WORD_CHARS}]+`))
-    .filter((t) => t.length >= 2 && !/^\d+$/.test(t) && !MERCHANT_STOPWORDS.has(t));
+export function normalizeMerchantKey(recipient: string, title: string = ''): string {
+  const hasRecipient = Boolean(recipient) && recipient !== MISSING_RECIPIENT;
+  const upperTitle = title.toUpperCase();
+  if (!hasRecipient && GENERIC_TITLE_RE.test(upperTitle)) return '';
+  const source = hasRecipient ? recipient.toUpperCase() : merchantPartOfCardTitle(upperTitle);
+  if (AMOUNT_CONDITIONAL_MERCHANTS.some((m) => source.includes(m))) return '';
+  const tokens = merchantTokens(source, !hasRecipient);
+  if (!tokens.some((t) => t.length >= 3)) return '';
   return tokens.slice(0, 2).join(' ');
 }
 

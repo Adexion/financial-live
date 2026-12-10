@@ -543,7 +543,8 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
               </label>
             </div>
 
-            {/* Quick Sample Demo Buttons */}
+            {/* Sample demo statements: only on an empty database, so demo rows never mix with real data */}
+            {transactions.length === 0 && (
             <div className="pt-1 space-y-2">
               <button
                 onClick={handleLoadSampleCsv}
@@ -561,6 +562,7 @@ export const TransactionsTab: React.FC<TransactionsTabProps> = ({
                 <span>Załaduj wyciąg z Konta Oszczędnościowego (OKO / Cele / Lokaty)</span>
               </button>
             </div>
+            )}
 
             {/* Import Summary */}
             {importSummary && (

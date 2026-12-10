@@ -85,6 +85,51 @@ test('no rule is learned from generic titles or amount-dependent merchants', () 
   assert.deepEqual(upsertUserRule([], '', 'Supermarkety', 'manual'), []);
 });
 
+test('card payments without recipient get a merchant key from the title', () => {
+  const none = 'Brak danych odbiorcy';
+  assert.equal(normalizeMerchantKey(none, 'AUCHAN POLSKA SP. Z O.O.  KATOWICE POL 2026-10-01'), 'AUCHAN');
+  assert.equal(normalizeMerchantKey(none, 'ZABKA Z1234 K.1  ZABRZE POL 2026-10-02'), 'ZABKA');
+  assert.equal(normalizeMerchantKey(none, 'PAYPAL *NETFLIX COM  4029357733 NLD 2026-10-03'), 'NETFLIX');
+  assert.equal(normalizeMerchantKey(none, 'PODATEK OD ODSETEK'), '');
+  assert.equal(normalizeMerchantKey(none, 'KAPITALIZACJA ODS.'), '');
+});
+
+test('the city never becomes (part of) a merchant key', () => {
+  const none = 'Brak danych odbiorcy';
+  assert.equal(normalizeMerchantKey(none, 'Allegro Poznan POL 2026-10-04'), 'ALLEGRO');
+  assert.equal(normalizeMerchantKey(none, '123 KATOWICE POL 2026-10-01'), '');
+  assert.equal(normalizeMerchantKey(none, 'ROSSMANN 123 KATOWICE POL 2026-10-01'), 'ROSSMANN');
+  assert.equal(normalizeMerchantKey(none, 'ROSSMANN 123  KATOWICE POL 2026-10-01'), 'ROSSMANN');
+  assert.equal(normalizeMerchantKey(none, 'ZABKA Z1234 K.1 ZABRZE POL 2026-10-02'), 'ZABKA');
+  assert.equal(normalizeMerchantKey(none, 'STACJA PALIW ORLEN NR 123  GLIWICE POL 2026-10-02'), 'ORLEN');
+  assert.equal(normalizeMerchantKey(none, 'SKLEP SPOZYWCZY 12  ZABRZE POL 2026-10-02'), '');
+  // merchant names containing generic words still learn
+  assert.equal(normalizeMerchantKey(none, 'PRZELEWY24*SKLEP XYZ  POZNAN POL 2026-10-02'), 'XYZ');
+  // recipients keep letter+digit names
+  assert.equal(normalizeMerchantKey('4F SPORT', ''), '4F SPORT');
+});
+
+test('a real double charge is found even with other payments in between', async () => {
+  const { analyzeCadenceAndAnomalies } = await import('./cadenceGuard.ts');
+  const { DEFAULT_CATEGORIES } = await import('./categorizer.ts');
+  const txs = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-10-01;;LPP RESERVED 123  KATOWICE POL 2026-10-01;-99,99
+2026-10-01;;SMYK SPOLKA AKCYJNA 12  KATOWICE POL 2026-10-01;-45,00
+2026-10-01;;LPP RESERVED 123  KATOWICE POL 2026-10-01;-99,99`).transactions;
+  const { anomalies } = analyzeCadenceAndAnomalies(txs, DEFAULT_CATEGORIES);
+  assert.equal(anomalies.filter((x) => x.type === 'DOUBLE_CHARGE').length, 1);
+});
+
+test('card payments at different merchants are not flagged as double charges', async () => {
+  const { analyzeCadenceAndAnomalies } = await import('./cadenceGuard.ts');
+  const { DEFAULT_CATEGORIES } = await import('./categorizer.ts');
+  const [a, b] = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
+2026-10-01;;LPP RESERVED 123  KATOWICE POL 2026-10-01;-99,99
+2026-10-01;;SMYK SPOLKA AKCYJNA 12  KATOWICE POL 2026-10-01;-99,99`).transactions;
+  const { anomalies } = analyzeCadenceAndAnomalies([a, b], DEFAULT_CATEGORIES);
+  assert.equal(anomalies.filter((x) => x.type === 'DOUBLE_CHARGE').length, 0);
+});
+
 test('learned user rules override built-in categories and fix flags', () => {
   const [tx] = parseBankCsv(`Data;Odbiorca;Tytuł;Kwota
 2026-10-01;FRYZJER ANNA 123;usluga;-80,00`).transactions;
